@@ -121,14 +121,12 @@ class ImageDropArea(QWidget):
         
         self.image_label = QLabel(self)
         self.image_label.setAlignment(Qt.AlignCenter)
-        # 核心修改1：让 QLabel 永远试图撑满父容器
         self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         
         self.info_label = QLabel(self)
         self.info_label.setAlignment(Qt.AlignCenter)
         self.info_label.setWordWrap(True)
         
-        # 核心修改2：去掉了 addWidget 里的 Qt.AlignCenter，让 QLabel 占满整个宽高
         layout.addWidget(self.image_label, 1)
         layout.addWidget(self.info_label, 0)
         self._set_default_style()
@@ -272,15 +270,38 @@ class TaskPage(QWidget):
         self.generate_button = QPushButton(self.original_btn_text)
         self.generate_button.setObjectName("primaryBtn")
         self.generate_button.setMinimumHeight(40)
-        copy_button = QPushButton("复制结果")
-        copy_button.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.output_edit.toPlainText()))
+        
+        # 修改复制按钮
+        self.copy_button = QPushButton("复制结果")
+        self.copy_button.clicked.connect(self._copy_result)
+        
         save_button = QPushButton("保存结果")
         save_button.clicked.connect(self._save_result)
 
         button_row.addWidget(self.generate_button, 1)
-        button_row.addWidget(copy_button)
+        button_row.addWidget(self.copy_button)
         button_row.addWidget(save_button)
         layout.addLayout(button_row)
+
+    def _copy_result(self):
+        content = self.output_edit.toPlainText().strip()
+        if not content:
+            QMessageBox.warning(self, "提示", "当前没有可复制的结果")
+            return
+        
+        # 复制到系统剪贴板
+        QGuiApplication.clipboard().setText(content)
+        
+        # 视觉反馈：变绿，改文字
+        self.copy_button.setText("✅ 已复制")
+        self.copy_button.setStyleSheet("background-color: #e6f4ea; color: #1e8e3e; border-color: #1e8e3e; font-weight: bold;")
+        
+        # 1.5秒后恢复原状
+        def reset_button():
+            self.copy_button.setText("复制结果")
+            self.copy_button.setStyleSheet("") # 清空内联样式，恢复全局 QSS
+            
+        QTimer.singleShot(1500, reset_button)
 
     def _choose_image(self):
         filename, _ = QFileDialog.getOpenFileName(self, "选择参考图片", "", "图片 (*.png *.jpg *.jpeg *.webp *.gif);;所有文件 (*.*)")
