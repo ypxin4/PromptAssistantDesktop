@@ -9,14 +9,14 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from PySide6.QtCore import QThread, Qt, Signal, QTimer
+from PySide6.QtCore import QThread, Qt, Signal, QTimer, QSize
 from PySide6.QtGui import QGuiApplication, QPixmap, QDragEnterEvent, QDropEvent, QImage
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
     QSplitter, QTabWidget, QVBoxLayout, QWidget, QInputDialog,
-    QSizePolicy
+    QSizePolicy, QLayout
 )
 
 from core.model_client import ModelClient, ModelError
@@ -45,6 +45,16 @@ QPushButton#primaryBtn:disabled { background-color: #99c5ec; }
 QPushButton#dangerBtn { background-color: #dc3545; color: white; border: none; font-weight: bold; }
 QPushButton#dangerBtn:hover { background-color: #c82333; }
 """
+
+
+class BoundedTextEdit(QPlainTextEdit):
+    """限制文本框向布局索要的尺寸，防止内容增多把窗口越撑越大。"""
+
+    def sizeHint(self):
+        return QSize(320, 160)
+
+    def minimumSizeHint(self):
+        return QSize(80, 60)
 
 
 def compress_image(path: str) -> tuple[str, str, QPixmap, float]:
@@ -144,10 +154,13 @@ class ImageDropArea(QWidget):
         self.image_label = QLabel(self)
         self.image_label.setAlignment(Qt.AlignCenter)
         self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.image_label.setMinimumSize(1, 1)  # 防止图片尺寸撑大最小高度
         
         self.info_label = QLabel(self)
         self.info_label.setAlignment(Qt.AlignCenter)
         self.info_label.setWordWrap(True)
+        self.info_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.info_label.setFixedHeight(50)  # 固定高度，任何状态都不再改变
         
         layout.addWidget(self.image_label, 1)
         layout.addWidget(self.info_label, 0)
@@ -208,6 +221,7 @@ class ImageDropArea(QWidget):
             try:
                 file_size_kb = Path(path).stat().st_size / 1024
                 size_text = f"{file_size_kb/1024:.2f} MB" if file_size_kb > 1024 else f"{file_size_kb:.0f} KB"
+                # 固定两行
                 self.info_label.setText(f"原图大小：{size_text}\n点击运行后将进行极速压缩")
             except:
                 pass
@@ -217,13 +231,15 @@ class ImageDropArea(QWidget):
     def show_compressed_image(self, compressed_pixmap: QPixmap, size_kb: float):
         self.current_pixmap = compressed_pixmap
         self._update_pixmap()
-        self.info_label.setText(f"✅ 已极限压缩至 {size_kb:.1f} KB\n(发送给 AI 的就是这张图)\n正在分析中...")
+        # 固定两行：把“发送给 AI 的就是这张图”合并到第一行，避免多出一行
+        self.info_label.setText(f"✅ 已压缩至 {size_kb:.1f} KB（发送给 AI 的就是这张图）\n正在分析中...")
 
     def clear_image(self):
         self.image_path = ""
         self.current_pixmap = None
         self.image_label.clear()
         self.image_label.setText("📸\n\n将图片拖拽至此\n或点击下方【浏览】按钮")
+        # 固定两行
         self.info_label.setText("支持 PNG、JPG、WebP\n点击运行后自动极速压缩 (512px / ~40KB)")
 
     def resizeEvent(self, event):
@@ -252,9 +268,9 @@ class TaskPage(QWidget):
             layout.addWidget(rule_box)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.source_edit = QPlainTextEdit()
+        self.source_edit = BoundedTextEdit()
         self.source_edit.setPlaceholderText("输入编辑要求（可选）")
-        self.output_edit = QPlainTextEdit()
+        self.output_edit = BoundedTextEdit()
         self.output_edit.setReadOnly(True)
         self.output_edit.setPlaceholderText("生成的提示词将在此处实时显示...")
 
@@ -355,6 +371,10 @@ class MainWindow(QMainWindow):
         self.active_output: QPlainTextEdit | None = None
         self.generate_buttons: list[QPushButton] = []
         self._build_ui()
+
+        # 锁定窗口，避免内容变化把窗口越撑越大
+        self.setMinimumSize(1000, 700)
+        self.centralWidget().layout().setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
 
     def _auto_clean_rules_once(self):
         flag_path = app_data_dir() / ".rule_cleaned_v1"
