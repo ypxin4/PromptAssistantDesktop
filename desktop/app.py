@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -7,10 +8,10 @@ from typing import Any
 from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtGui import QGuiApplication, QPixmap, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDoubleSpinBox, QFileDialog,
+    QApplication, QComboBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from core.model_client import ModelClient, ModelError
@@ -66,45 +67,28 @@ class ImageDropArea(QWidget):
         self.setAcceptDrops(True)
         self.setObjectName("ImageDropArea")
         self.image_path = ""
-        
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
-        
         self.image_label = QLabel(self)
         self.image_label.setAlignment(Qt.AlignCenter)
-        # 限制图片最大尺寸，不让它无限制撑大
-        self.image_label.setMaximumSize(500, 500) 
-        
+        self.image_label.setMaximumSize(500, 500)
         self.info_label = QLabel(self)
         self.info_label.setAlignment(Qt.AlignCenter)
         self.info_label.setWordWrap(True)
-        
         layout.addWidget(self.image_label, 1, Qt.AlignCenter)
         layout.addWidget(self.info_label, 0, Qt.AlignCenter)
-        
         self._set_default_style()
         self.clear_image()
 
     def _set_default_style(self):
-        self.setStyleSheet("""
-            QWidget#ImageDropArea {
-                border: 2px dashed #b0b0b0;
-                border-radius: 12px;
-                background-color: #f9f9f9;
-            }
-        """)
+        self.setStyleSheet("QWidget#ImageDropArea { border: 2px dashed #b0b0b0; border-radius: 12px; background-color: #f9f9f9; }")
         self.info_label.setStyleSheet("color: #777; font-size: 13px; border: none; background: transparent;")
         self.image_label.setStyleSheet("border: none; background: transparent; color: #777; font-size: 15px;")
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
-            self.setStyleSheet("""
-                QWidget#ImageDropArea {
-                    border: 2px dashed #0078d4;
-                    background-color: #e5f1fb;
-                }
-            """)
+            self.setStyleSheet("QWidget#ImageDropArea { border: 2px dashed #0078d4; background-color: #e5f1fb; }")
         else:
             event.ignore()
 
@@ -136,13 +120,9 @@ class ImageDropArea(QWidget):
             scaled_pixmap = pixmap.scaled(self.image_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.image_label.setPixmap(scaled_pixmap)
             self.setToolTip(path)
-            
             try:
                 file_size_kb = Path(path).stat().st_size / 1024
-                if file_size_kb > 1024:
-                    size_text = f"{file_size_kb/1024:.2f} MB"
-                else:
-                    size_text = f"{file_size_kb:.0f} KB"
+                size_text = f"{file_size_kb/1024:.2f} MB" if file_size_kb > 1024 else f"{file_size_kb:.0f} KB"
                 self.info_label.setText(f"原图大小：{size_text}\n发送时裁切至 512px 并压至 40KB 以内")
             except:
                 pass
@@ -182,27 +162,21 @@ class TaskPage(QWidget):
             layout.addWidget(rule_box)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
-
         self.source_edit = QPlainTextEdit()
         self.source_edit.setPlaceholderText("输入编辑要求（可选）")
-
         self.output_edit = QPlainTextEdit()
         self.output_edit.setReadOnly(True)
         self.output_edit.setPlaceholderText("生成的提示词将在此处实时显示...")
 
         if mode == "caption":
             self.image_drop = ImageDropArea(self)
-            
             right_widget = QWidget()
             right_layout = QVBoxLayout(right_widget)
             right_layout.setContentsMargins(0, 0, 0, 0)
-
             right_layout.addWidget(QLabel("补充编辑要求："))
             right_layout.addWidget(self.source_edit, 1)
-
             right_layout.addWidget(QLabel("生成结果："))
             right_layout.addWidget(self.output_edit, 2)
-
             self.splitter.addWidget(self.image_drop)
             self.splitter.addWidget(right_widget)
             self.splitter.setSizes([450, 750])
@@ -210,11 +184,9 @@ class TaskPage(QWidget):
             input_group = QGroupBox("编辑要求 / 提示词输入")
             input_layout = QVBoxLayout(input_group)
             input_layout.addWidget(self.source_edit)
-
             output_group = QGroupBox("生成结果")
             output_layout = QVBoxLayout(output_group)
             output_layout.addWidget(self.output_edit)
-
             self.splitter.addWidget(input_group)
             self.splitter.addWidget(output_group)
             self.splitter.setSizes([600, 600])
@@ -222,7 +194,6 @@ class TaskPage(QWidget):
         layout.addWidget(self.splitter, 1)
 
         button_row = QHBoxLayout()
-        
         if mode == "caption":
             self.browse_button = QPushButton("浏览图片")
             self.browse_button.clicked.connect(self._choose_image)
@@ -231,24 +202,18 @@ class TaskPage(QWidget):
         self.generate_button = QPushButton(self.original_btn_text)
         self.generate_button.setObjectName("primaryBtn")
         self.generate_button.setMinimumHeight(40)
-
         copy_button = QPushButton("复制结果")
         copy_button.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.output_edit.toPlainText()))
-
         save_button = QPushButton("保存结果")
         save_button.clicked.connect(self._save_result)
 
         button_row.addWidget(self.generate_button, 1)
         button_row.addWidget(copy_button)
         button_row.addWidget(save_button)
-
         layout.addLayout(button_row)
 
     def _choose_image(self):
-        filename, _ = QFileDialog.getOpenFileName(
-            self, "选择参考图片", "",
-            "图片 (*.png *.jpg *.jpeg *.webp *.gif);;所有文件 (*.*)",
-        )
+        filename, _ = QFileDialog.getOpenFileName(self, "选择参考图片", "", "图片 (*.png *.jpg *.jpeg *.webp *.gif);;所有文件 (*.*)")
         if filename:
             self.image_drop.set_image(filename)
 
@@ -257,9 +222,7 @@ class TaskPage(QWidget):
         if not content:
             QMessageBox.warning(self, "提示", "当前没有可保存的结果")
             return
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "保存结果", "提示词结果.txt", "文本文件 (*.txt);;所有文件 (*.*)"
-        )
+        filename, _ = QFileDialog.getSaveFileName(self, "保存结果", "提示词结果.txt", "文本文件 (*.txt);;所有文件 (*.*)")
         if filename:
             Path(filename).write_text(content, encoding="utf-8")
 
@@ -269,15 +232,12 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("提示词小助手 Desktop")
         self.resize(1300, 850)
-
         self.config = load_config()
         self.api_key = get_api_key(self.config)
         self.rules = load_user_rules()
-
         self.worker: GenerateWorker | None = None
         self.active_output: QPlainTextEdit | None = None
         self.generate_buttons: list[QPushButton] = []
-
         self._build_ui()
 
     def _build_ui(self):
@@ -311,7 +271,6 @@ class MainWindow(QMainWindow):
         group = self.rules.get(group_name, {})
         if not isinstance(group, dict):
             return result
-
         for rule_id, rule in group.items():
             if not isinstance(rule, dict):
                 continue
@@ -325,12 +284,10 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(15, 15, 15, 15)
-
         selector_row = QHBoxLayout()
         self.rule_category_combo = QComboBox()
         self.rule_category_combo.addItem("提示词优化规则", "expand_prompts")
         self.rule_category_combo.addItem("图片反推规则", "vision_prompts")
-
         self.rule_combo = QComboBox()
         selector_row.addWidget(self.rule_category_combo)
         selector_row.addWidget(self.rule_combo, 1)
@@ -403,21 +360,17 @@ class MainWindow(QMainWindow):
         self.api_key_edit = QLineEdit(self.api_key)
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
 
-        self.temperature_spin = QDoubleSpinBox()
-        self.temperature_spin.setRange(0.0, 2.0)
-        self.temperature_spin.setSingleStep(0.1)
-        self.temperature_spin.setValue(float(self.config.get("temperature", 0.7)))
-
-        self.max_tokens_spin = QSpinBox()
-        self.max_tokens_spin.setRange(1, 131072)
-        self.max_tokens_spin.setValue(int(self.config.get("max_tokens", 4096)))
+        # 新增：自定义 JSON 参数输入框
+        self.custom_payload_edit = QPlainTextEdit()
+        self.custom_payload_edit.setPlaceholderText('例如：\n{"enable_thinking": true}\n或\n{"thinking": {"type": "enabled"}}')
+        self.custom_payload_edit.setMaximumHeight(100)
+        self.custom_payload_edit.setPlainText(str(self.config.get("custom_payload", "")))
 
         form.addRow("服务商", self.provider_combo)
         form.addRow("Base URL", self.base_url_edit)
         form.addRow("模型名称", self.model_edit)
         form.addRow("API Key", self.api_key_edit)
-        form.addRow("Temperature", self.temperature_spin)
-        form.addRow("Max Tokens", self.max_tokens_spin)
+        form.addRow("高级参数(JSON)", self.custom_payload_edit)
         layout.addLayout(form)
 
         save_button = QPushButton("保存设置")
@@ -425,19 +378,28 @@ class MainWindow(QMainWindow):
         save_button.clicked.connect(self._save_settings)
         layout.addWidget(save_button)
 
-        note = QLabel("配置文件保存在 %APPDATA%\\PromptAssistantDesktop。")
+        note = QLabel("提示：高级参数请填写合法的 JSON，软件会自动合并到接口请求体中，可用于开启或关闭思考模式。")
         note.setStyleSheet("color: #888; margin-top: 10px;")
+        note.setWordWrap(True)
         layout.addWidget(note)
         layout.addStretch()
         return page
 
     def _save_settings(self):
+        # 校验 JSON 是否合法
+        custom_payload = self.custom_payload_edit.toPlainText().strip()
+        if custom_payload:
+            try:
+                json.loads(custom_payload)
+            except json.JSONDecodeError:
+                QMessageBox.warning(self, "格式错误", "高级参数必须是合法的 JSON 格式，请检查括号和引号！")
+                return
+
         self.config.update({
             "provider": self.provider_combo.currentData(),
             "base_url": self.base_url_edit.text().strip(),
             "model": self.model_edit.text().strip(),
-            "temperature": self.temperature_spin.value(),
-            "max_tokens": self.max_tokens_spin.value(),
+            "custom_payload": custom_payload,
         })
         new_key = self.api_key_edit.text().strip()
         self.api_key = new_key
@@ -532,7 +494,6 @@ def main():
     app.setApplicationName("PromptAssistantDesktop")
     app.setOrganizationName("PromptAssistant")
     app.setStyleSheet(MODERN_QSS)
-    
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
