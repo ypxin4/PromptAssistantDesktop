@@ -22,6 +22,7 @@ from core.model_client import ModelClient, ModelError
 from core.store import (
     get_api_key, load_config, load_resource_json,
     load_user_rules, save_config, save_user_rules, set_api_key,
+    app_data_dir
 )
 
 MODERN_QSS = """
@@ -283,10 +284,43 @@ class MainWindow(QMainWindow):
         self.config = load_config()
         self.api_key = get_api_key(self.config)
         self.rules = load_user_rules()
+        
+        # 首次运行清理多余规则
+        self._auto_clean_rules_once()
+
         self.worker: GenerateWorker | None = None
         self.active_output: QPlainTextEdit | None = None
         self.generate_buttons: list[QPushButton] = []
         self._build_ui()
+
+    def _auto_clean_rules_once(self):
+        """首次运行新版时，自动清理掉多余的规则，只保留核心的两个"""
+        flag_path = app_data_dir() / ".rule_cleaned_v1"
+        if flag_path.exists():
+            return
+
+        changed = False
+        # 1. 清理提示词优化规则，只保留包含“通用”的
+        expand = self.rules.get("expand_prompts", {})
+        if isinstance(expand, dict):
+            keys_to_del = [k for k, v in expand.items() if "通用" not in v.get("name", "")]
+            for k in keys_to_del:
+                del expand[k]
+                changed = True
+
+        # 2. 清理图片反推规则，只保留包含“像素级描述”的
+        vision = self.rules.get("vision_prompts", {})
+        if isinstance(vision, dict):
+            keys_to_del = [k for k, v in vision.items() if "像素级描述" not in v.get("name", "")]
+            for k in keys_to_del:
+                del vision[k]
+                changed = True
+
+        if changed:
+            save_user_rules(self.rules)
+        
+        # 生成标记文件，以后不再执行
+        flag_path.touch()
 
     def _build_ui(self):
         central = QWidget()
@@ -347,7 +381,6 @@ class MainWindow(QMainWindow):
         self.rule_editor = QPlainTextEdit()
         layout.addWidget(self.rule_editor, 1)
 
-        # 底部按钮行
         btn_row = QHBoxLayout()
         
         add_btn = QPushButton("➕ 新增规则")
@@ -409,7 +442,6 @@ class MainWindow(QMainWindow):
         try:
             save_user_rules(self.rules)
             QMessageBox.information(self, "保存成功", "规则修改已保存。")
-            # 刷新一下主页面的下拉菜单
             self._refresh_main_pages()
         except Exception as exc:
             QMessageBox.critical(self, "保存失败", str(exc))
@@ -421,9 +453,7 @@ class MainWindow(QMainWindow):
             group_name = self.rule_category_combo.currentData()
             group = self.rules.setdefault(group_name, {})
 
-            # 生成一个唯一的 ID
             rule_id = f"custom_{int(time.time())}"
-
             group[rule_id] = {
                 "name": rule_name,
                 "content": "请在这里输入新的规则内容...",
@@ -433,7 +463,6 @@ class MainWindow(QMainWindow):
             try:
                 save_user_rules(self.rules)
                 self._populate_rule_combo()
-                # 选中新增的项
                 index = self.rule_combo.findData(rule_id)
                 if index >= 0:
                     self.rule_combo.setCurrentIndex(index)
@@ -466,13 +495,10 @@ class MainWindow(QMainWindow):
                     QMessageBox.critical(self, "保存失败", str(exc))
 
     def _refresh_main_pages(self):
-        """当规则发生变动时，重新加载主页面的下拉框"""
-        # 重新加载图片反推页的规则
         self.caption_page.rule_combo.clear()
         for label, rule_id in self._get_prompt_items("vision_prompts"):
             self.caption_page.rule_combo.addItem(label, rule_id)
             
-        # 重新加载提示词优化页的规则
         self.expand_page.rule_combo.clear()
         for label, rule_id in self._get_prompt_items("expand_prompts"):
             self.expand_page.rule_combo.addItem(label, rule_id)
@@ -595,7 +621,6 @@ class MainWindow(QMainWindow):
         for btn in self.generate_buttons:
             btn.setEnabled(False)
         
-        # ====== 压缩与视觉反馈 ======
         images_data = []
         if images:
             page.generate_button.setText("正在压缩图片...")
@@ -613,7 +638,6 @@ class MainWindow(QMainWindow):
                     btn.setEnabled(True)
                 page.generate_button.setText(page.original_btn_text)
                 return
-        # ==========================
 
         page.generate_button.setText("正在生成，请稍候...")
         QApplication.processEvents()
