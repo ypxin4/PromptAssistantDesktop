@@ -139,7 +139,7 @@ class ImageDropArea(QLabel):
         self.setMinimumSize(300, 300)
         self.image_path = ""
         self._set_default_style()
-        self.setText("📸\n\n将图片拖拽至此\n或点击下方【浏览】按钮\n\n支持 PNG、JPG、WebP\n(自动压缩至 100KB 以内)")
+        self.clear_image()
 
     def _set_default_style(self):
         self.setStyleSheet("""
@@ -181,7 +181,6 @@ class ImageDropArea(QLabel):
         self._set_default_style()
 
     def mousePressEvent(self, event):
-        # 点击区域也可以触发浏览
         if event.button() == Qt.LeftButton:
             self.parent()._choose_image()
 
@@ -189,17 +188,27 @@ class ImageDropArea(QLabel):
         self.image_path = path
         pixmap = QPixmap(path)
         if not pixmap.isNull():
-            # 等比例缩放以适应显示区域
             scaled_pixmap = pixmap.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.setPixmap(scaled_pixmap)
             self.setToolTip(path)
+            
+            # 在图片下方显示原图大小（直观反馈）
+            try:
+                file_size_kb = Path(path).stat().st_size / 1024
+                if file_size_kb > 1024:
+                    size_text = f"{file_size_kb/1024:.2f} MB"
+                else:
+                    size_text = f"{file_size_kb:.0f} KB"
+                self.setText(f"\n\n原图大小：{size_text}\n发送时将自动压缩至 100KB 以内")
+            except:
+                pass
         else:
             self.setText("图片加载失败")
 
     def clear_image(self):
         self.image_path = ""
         self.setPixmap(QPixmap())
-        self.setText("📸\n\n将图片拖拽至此\n或点击下方【浏览】按钮\n\n支持 PNG、JPG、WebP\n(自动压缩至 100KB 以内)")
+        self.setText("📸\n\n将图片拖拽至此\n或点击下方【浏览】按钮\n\n支持 PNG、JPG、WebP\n(发送时自动压缩至 100KB 以内)")
 
 
 # ==========================================
@@ -216,7 +225,6 @@ class TaskPage(QWidget):
         layout.setSpacing(15)
         layout.setContentsMargins(15, 15, 15, 15)
 
-        # 顶部：规则选择区
         if self.rule_items:
             rule_box = QGroupBox("规则")
             rule_layout = QHBoxLayout(rule_box)
@@ -226,20 +234,16 @@ class TaskPage(QWidget):
             rule_layout.addWidget(self.rule_combo, 1)
             layout.addWidget(rule_box)
 
-        # 核心布局：Splitter
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # 输入框（无论是左边还是右上方，统一实例化）
         self.source_edit = QPlainTextEdit()
         self.source_edit.setPlaceholderText("输入编辑要求（可选）")
 
-        # 输出框
         self.output_edit = QPlainTextEdit()
         self.output_edit.setReadOnly(True)
         self.output_edit.setPlaceholderText("生成的提示词将在此处实时显示...")
 
         if mode == "caption":
-            # 图片反推页面：左边图片，右边上下（上要求，下输出）
             self.image_drop = ImageDropArea(self)
             
             right_widget = QWidget()
@@ -256,7 +260,6 @@ class TaskPage(QWidget):
             self.splitter.addWidget(right_widget)
             self.splitter.setSizes([500, 700])
         else:
-            # 纯文本页面：经典的左右布局
             input_group = QGroupBox("编辑要求 / 提示词输入")
             input_layout = QVBoxLayout(input_group)
             input_layout.addWidget(self.source_edit)
@@ -271,7 +274,6 @@ class TaskPage(QWidget):
 
         layout.addWidget(self.splitter, 1)
 
-        # 底部按钮区
         button_row = QHBoxLayout()
         
         if mode == "caption":
@@ -289,7 +291,7 @@ class TaskPage(QWidget):
         save_button = QPushButton("保存结果")
         save_button.clicked.connect(self._save_result)
 
-        button_row.addWidget(self.generate_button, 1)  # 生成按钮占更多宽度
+        button_row.addWidget(self.generate_button, 1)
         button_row.addWidget(copy_button)
         button_row.addWidget(save_button)
 
@@ -346,23 +348,17 @@ class MainWindow(QMainWindow):
         expand_items = self._get_prompt_items("expand_prompts")
         caption_items = self._get_prompt_items("vision_prompts")
 
-        # 页面 1：图片反推
         self.caption_page = TaskPage("caption", "图片反推", caption_items)
         self.caption_page.generate_button.clicked.connect(lambda: self._run_task(self.caption_page))
         tabs.addTab(self.caption_page, "图片反推")
 
-        # 页面 2：提示词优化 (纯文本)
         self.expand_page = TaskPage("expand", "提示词优化", expand_items)
         self.expand_page.generate_button.clicked.connect(lambda: self._run_task(self.expand_page))
         tabs.addTab(self.expand_page, "提示词优化")
 
-        # 页面 3：规则管理
         tabs.addTab(self._build_rules_page(), "规则管理")
-
-        # 页面 4：设置
         tabs.addTab(self._build_settings_page(), "设置")
 
-        # 收集按钮用于统一禁用/启用
         self.generate_buttons.append(self.caption_page.generate_button)
         self.generate_buttons.append(self.expand_page.generate_button)
 
@@ -591,8 +587,6 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("PromptAssistantDesktop")
     app.setOrganizationName("PromptAssistant")
-    
-    # 应用现代化 QSS 样式
     app.setStyleSheet(MODERN_QSS)
     
     window = MainWindow()
