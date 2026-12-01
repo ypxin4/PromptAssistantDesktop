@@ -62,7 +62,6 @@ class ModelClient:
         else:
             user_message = {"role": "user", "content": user_text}
 
-        # 基础 Payload
         payload: dict[str, Any] = {
             "model": self.config.get("model", ""),
             "messages": [
@@ -72,7 +71,6 @@ class ModelClient:
             "stream": True,
         }
 
-        # 合并用户自定义的高级参数 (如思考模式)
         custom_payload_str = str(self.config.get("custom_payload", "")).strip()
         if custom_payload_str:
             try:
@@ -80,7 +78,7 @@ class ModelClient:
                 if isinstance(custom_data, dict):
                     payload.update(custom_data)
             except json.JSONDecodeError:
-                print(f"警告：自定义参数不是合法的 JSON 格式，已忽略。输入内容: {custom_payload_str}")
+                pass
 
         try:
             response = self.session.post(
@@ -106,8 +104,8 @@ class ModelClient:
                     choices = data.get("choices") or []
                     if choices:
                         delta = choices[0].get("delta", {})
-                        # 优先获取思考过程(reasoning_content)或正文(content)
-                        content_piece = delta.get("content") or delta.get("reasoning_content", "")
+                        # 【关键修改】这里强行过滤，只提取 content，绝对不要 reasoning_content
+                        content_piece = delta.get("content")
                         if content_piece:
                             yield content_piece
                 except json.JSONDecodeError:
@@ -167,7 +165,8 @@ class ModelClient:
                 if data.get("error"):
                     raise ModelError(str(data["error"]))
                 message = data.get("message") or {}
-                content_piece = message.get("content") or message.get("thinking", "")
+                # 【关键修改】这里同样只提取 content，过滤掉 thinking
+                content_piece = message.get("content")
                 if content_piece:
                     yield content_piece
                 if data.get("done"):
