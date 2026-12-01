@@ -199,34 +199,51 @@ class ModelClient:
             raise ModelError(f"图片不存在：{path}")
 
         try:
+            # 记录原始大小用于控制台打印（后台确认）
+            original_size_kb = path.stat().st_size / 1024
+
             img = Image.open(path)
-            if img.mode in ("RGBA", "P"):
+            
+            # 强制转为 RGB，去除透明通道
+            if img.mode != "RGB":
                 img = img.convert("RGB")
 
-            max_size = (2048, 2048)
-            img.thumbnail(max_size, Image.Resampling.LANCZOS)
+            # 1. 限制初始最大边长为 1024。1024px 对于反推绝对足够，且更容易压进100K
+            max_dim = 1024
+            if max(img.size) > max_dim:
+                img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
 
-            target_size = 100 * 1024  # 100KB
+            target_bytes = 100 * 1024  # 100KB
             quality = 85
 
+            buffer = io.BytesIO()
+            
+            # 2. 极限循环压缩
             while True:
-                buffer = io.BytesIO()
-                img.save(buffer, format="JPEG", quality=quality)
+                buffer.seek(0)
+                buffer.truncate()
+                # optimize=True 会进一步优化体积
+                img.save(buffer, format="JPEG", quality=quality, optimize=True)
                 size = len(buffer.getvalue())
 
-                if size <= target_size:
+                if size <= target_bytes:
                     break
 
-                if quality > 30:
-                    quality -= 10
+                if quality > 20:
+                    # 每次降 15 的质量，降得更狠
+                    quality -= 15
                 else:
+                    # 如果质量已经压到 20 还不行（极小概率），只能暴力缩小尺寸
                     width, height = img.size
                     new_width = int(width * 0.8)
                     new_height = int(height * 0.8)
-                    if new_width < 200 or new_height < 200:
-                        break
+                    if new_width < 100 or new_height < 100:
+                        break # 极小图兜底
                     img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
-                    quality = 85
+                    quality = 60
+
+            final_size_kb = len(buffer.getvalue()) / 1024
+            print(f"[图片压缩] 原始: {original_size_kb:.1f}KB -> 压缩后: {final_size_kb:.1f}KB")
 
             encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
             return "image/jpeg", encoded
