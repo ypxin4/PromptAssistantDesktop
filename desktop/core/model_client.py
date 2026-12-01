@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-import base64
-import io
 import json
-from pathlib import Path
 from typing import Any, Generator
 
 import requests
-from PIL import Image
 
 
 class ModelError(RuntimeError):
@@ -23,21 +19,22 @@ class ModelClient:
         self,
         system_prompt: str,
         user_text: str,
-        images: list[str] | None = None,
+        images_data: list[tuple[str, str]] | None = None,
     ) -> Generator[str, None, None]:
-        images = images or []
+        # images_data 格式: [(mime_type, base64_string), ...]
+        images_data = images_data or []
         provider = self.config.get("provider", "openai_compatible")
 
         if provider == "ollama":
-            yield from self._chat_ollama_stream(system_prompt, user_text, images)
+            yield from self._chat_ollama_stream(system_prompt, user_text, images_data)
         else:
-            yield from self._chat_openai_compatible_stream(system_prompt, user_text, images)
+            yield from self._chat_openai_compatible_stream(system_prompt, user_text, images_data)
 
     def _chat_openai_compatible_stream(
         self,
         system_prompt: str,
         user_text: str,
-        images: list[str],
+        images_data: list[tuple[str, str]],
     ) -> Generator[str, None, None]:
         base_url = str(self.config.get("base_url", "")).strip().rstrip("/")
         if not base_url:
@@ -50,10 +47,9 @@ class ModelClient:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        if images:
+        if images_data:
             content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
-            for image_path in images:
-                mime_type, encoded = self._encode_image(image_path)
+            for mime_type, encoded in images_data:
                 content.append({
                     "type": "image_url",
                     "image_url": {"url": f"data:{mime_type};base64,{encoded}"},
@@ -104,7 +100,7 @@ class ModelClient:
                     choices = data.get("choices") or []
                     if choices:
                         delta = choices[0].get("delta", {})
-                        # 【关键修改】这里强行过滤，只提取 content，绝对不要 reasoning_content
+                        # 只提取 content，强行过滤 reasoning_content
                         content_piece = delta.get("content")
                         if content_piece:
                             yield content_piece
@@ -115,7 +111,7 @@ class ModelClient:
         self,
         system_prompt: str,
         user_text: str,
-        images: list[str],
+        images_data: list[tuple[str, str]],
     ) -> Generator[str, None, None]:
         base_url = str(self.config.get("base_url", "http://localhost:11434/")).strip().rstrip("/")
         endpoint = base_url if base_url.endswith("/api/chat") else f"{base_url}/api/chat"
@@ -125,11 +121,8 @@ class ModelClient:
             {"role": "user", "content": user_text},
         ]
 
-        if images:
-            encoded_images = []
-            for image_path in images:
-                _, encoded = self._encode_image(image_path)
-                encoded_images.append(encoded)
+        if images_data:
+            encoded_images = [encoded for _, encoded in images_data]
             messages[-1]["images"] = encoded_images
 
         payload: dict[str, Any] = {
@@ -165,7 +158,6 @@ class ModelClient:
                 if data.get("error"):
                     raise ModelError(str(data["error"]))
                 message = data.get("message") or {}
-                # 【关键修改】这里同样只提取 content，过滤掉 thinking
                 content_piece = message.get("content")
                 if content_piece:
                     yield content_piece
@@ -173,43 +165,3 @@ class ModelClient:
                     break
             except json.JSONDecodeError:
                 continue
-
-    @staticmethod
-    def _encode_image(image_path: str) -> tuple[str, str]:
-        path = Path(image_path).expanduser()
-        if not path.is_file():
-            raise ModelError(f"图片不存在：{path}")
-
-        try:
-            img = Image.open(path)
-            if img.mode != "RGB":
-                img = img.convert("RGB")
-
-            max_dim = 512
-            if max(img.size) > max_dim:
-                img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-
-            target_bytes = 40 * 1024  # 40KB
-            quality = 80
-            buffer = io.BytesIO()
-            
-            while True:
-                buffer.seek(0)
-                buffer.truncate()
-                img.save(buffer, format="JPEG", quality=quality, optimize=True)
-                if len(buffer.getvalue()) <= target_bytes:
-                    break
-                if quality > 20:
-                    quality -= 10
-                else:
-                    width, height = img.size
-                    new_width, new_height = int(width * 0.85), int(height * 0.85)
-                    if new_width < 100 or new_height < 100:
-                        break
-                    img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
-                    quality = 70
-
-            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-            return "image/jpeg", encoded
-        except Exception as exc:
-            raise ModelError(f"图片读取或压缩失败：{exc}") from exc
