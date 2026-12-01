@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QSplitter, QTabWidget, QVBoxLayout, QWidget, QInputDialog
 )
 
 from core.model_client import ModelClient, ModelError
@@ -39,10 +40,11 @@ QPushButton:disabled { background-color: #e0e0e0; color: #999; }
 QPushButton#primaryBtn { background-color: #0078d4; color: white; border: none; font-weight: bold; }
 QPushButton#primaryBtn:hover { background-color: #005a9e; }
 QPushButton#primaryBtn:disabled { background-color: #99c5ec; }
+QPushButton#dangerBtn { background-color: #dc3545; color: white; border: none; font-weight: bold; }
+QPushButton#dangerBtn:hover { background-color: #c82333; }
 """
 
 
-# 独立的压缩函数，供 UI 线程调用
 def compress_image(path: str) -> tuple[str, str, QPixmap, float]:
     img = Image.open(path)
     if img.mode != "RGB":
@@ -184,9 +186,6 @@ class ImageDropArea(QWidget):
         self.info_label.setText("支持 PNG、JPG、WebP\n点击运行后自动极速压缩 (512px / ~40KB)")
 
     def resizeEvent(self, event):
-        if self.image_path:
-            # 避免缩略图在拉伸窗口时被重新强制覆盖为原图
-            pass
         super().resizeEvent(event)
 
 
@@ -329,14 +328,17 @@ class MainWindow(QMainWindow):
             result.append((str(rule.get("name", rule_id)), str(rule_id)))
         return result
 
+    # ================= 规则管理页面 =================
     def _build_rules_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(15, 15, 15, 15)
+
         selector_row = QHBoxLayout()
         self.rule_category_combo = QComboBox()
         self.rule_category_combo.addItem("提示词优化规则", "expand_prompts")
         self.rule_category_combo.addItem("图片反推规则", "vision_prompts")
+        
         self.rule_combo = QComboBox()
         selector_row.addWidget(self.rule_category_combo)
         selector_row.addWidget(self.rule_combo, 1)
@@ -345,10 +347,26 @@ class MainWindow(QMainWindow):
         self.rule_editor = QPlainTextEdit()
         layout.addWidget(self.rule_editor, 1)
 
-        save_button = QPushButton("保存当前规则")
-        save_button.setObjectName("primaryBtn")
-        save_button.clicked.connect(self._save_current_rule)
-        layout.addWidget(save_button)
+        # 底部按钮行
+        btn_row = QHBoxLayout()
+        
+        add_btn = QPushButton("➕ 新增规则")
+        add_btn.clicked.connect(self._add_rule)
+        
+        del_btn = QPushButton("🗑️ 删除当前规则")
+        del_btn.setObjectName("dangerBtn")
+        del_btn.clicked.connect(self._delete_rule)
+        
+        save_btn = QPushButton("💾 保存当前修改")
+        save_btn.setObjectName("primaryBtn")
+        save_btn.clicked.connect(self._save_current_rule)
+
+        btn_row.addWidget(add_btn)
+        btn_row.addWidget(del_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(save_btn)
+        
+        layout.addLayout(btn_row)
 
         self.rule_category_combo.currentIndexChanged.connect(self._populate_rule_combo)
         self.rule_combo.currentIndexChanged.connect(self._load_selected_rule)
@@ -378,6 +396,9 @@ class MainWindow(QMainWindow):
     def _save_current_rule(self):
         group_name = self.rule_category_combo.currentData()
         rule_id = self.rule_combo.currentData()
+        if not rule_id:
+            return
+            
         group = self.rules.get(group_name)
         if not isinstance(group, dict):
             return
@@ -387,9 +408,75 @@ class MainWindow(QMainWindow):
         rule["content"] = self.rule_editor.toPlainText()
         try:
             save_user_rules(self.rules)
-            QMessageBox.information(self, "保存成功", "规则已经保存到用户配置目录。")
+            QMessageBox.information(self, "保存成功", "规则修改已保存。")
+            # 刷新一下主页面的下拉菜单
+            self._refresh_main_pages()
         except Exception as exc:
             QMessageBox.critical(self, "保存失败", str(exc))
+
+    def _add_rule(self):
+        text, ok = QInputDialog.getText(self, "新增规则", "请输入新规则的名称:")
+        if ok and text.strip():
+            rule_name = text.strip()
+            group_name = self.rule_category_combo.currentData()
+            group = self.rules.setdefault(group_name, {})
+
+            # 生成一个唯一的 ID
+            rule_id = f"custom_{int(time.time())}"
+
+            group[rule_id] = {
+                "name": rule_name,
+                "content": "请在这里输入新的规则内容...",
+                "showIn": ["frontend", "node"]
+            }
+            
+            try:
+                save_user_rules(self.rules)
+                self._populate_rule_combo()
+                # 选中新增的项
+                index = self.rule_combo.findData(rule_id)
+                if index >= 0:
+                    self.rule_combo.setCurrentIndex(index)
+                self._refresh_main_pages()
+            except Exception as exc:
+                QMessageBox.critical(self, "保存失败", str(exc))
+
+    def _delete_rule(self):
+        group_name = self.rule_category_combo.currentData()
+        rule_id = self.rule_combo.currentData()
+        if not rule_id:
+            return
+
+        reply = QMessageBox.question(
+            self, '确认删除',
+            '确定要删除当前选中的规则吗？此操作不可恢复！',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+
+        if reply == QMessageBox.StandardButton.Yes:
+            group = self.rules.get(group_name, {})
+            if rule_id in group:
+                del group[rule_id]
+                try:
+                    save_user_rules(self.rules)
+                    self._populate_rule_combo()
+                    self._refresh_main_pages()
+                    QMessageBox.information(self, "删除成功", "规则已删除。")
+                except Exception as exc:
+                    QMessageBox.critical(self, "保存失败", str(exc))
+
+    def _refresh_main_pages(self):
+        """当规则发生变动时，重新加载主页面的下拉框"""
+        # 重新加载图片反推页的规则
+        self.caption_page.rule_combo.clear()
+        for label, rule_id in self._get_prompt_items("vision_prompts"):
+            self.caption_page.rule_combo.addItem(label, rule_id)
+            
+        # 重新加载提示词优化页的规则
+        self.expand_page.rule_combo.clear()
+        for label, rule_id in self._get_prompt_items("expand_prompts"):
+            self.expand_page.rule_combo.addItem(label, rule_id)
+    # ================================================
 
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
@@ -426,7 +513,7 @@ class MainWindow(QMainWindow):
         save_button.clicked.connect(self._save_settings)
         layout.addWidget(save_button)
 
-        note = QLabel("提示：高级参数请填写合法的 JSON，软件会自动合并到接口请求体中，可用于开启或关闭思考模式。")
+        note = QLabel("提示：高级参数请填写合法的 JSON，软件会自动合并到接口请求体中。")
         note.setStyleSheet("color: #888; margin-top: 10px;")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -439,7 +526,7 @@ class MainWindow(QMainWindow):
             try:
                 json.loads(custom_payload)
             except json.JSONDecodeError:
-                QMessageBox.warning(self, "格式错误", "高级参数必须是合法的 JSON 格式，请检查括号和引号！")
+                QMessageBox.warning(self, "格式错误", "高级参数必须是合法的 JSON 格式！")
                 return
 
         self.config.update({
@@ -512,14 +599,13 @@ class MainWindow(QMainWindow):
         images_data = []
         if images:
             page.generate_button.setText("正在压缩图片...")
-            QApplication.processEvents() # 强制刷新 UI，让文字和动画立即出现
+            QApplication.processEvents()
             
             try:
                 for img_path in images:
                     mime, b64, pixmap, size_kb = compress_image(img_path)
                     images_data.append((mime, b64))
                     if page.mode == "caption":
-                        # 将左侧预览区替换为实际压缩后的图像，并更新提示
                         page.image_drop.show_compressed_image(pixmap, size_kb)
             except Exception as e:
                 QMessageBox.critical(self, "图片处理失败", str(e))
