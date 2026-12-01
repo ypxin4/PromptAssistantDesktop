@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,89 +19,22 @@ from core.store import (
     load_user_rules, save_config, save_user_rules, set_api_key,
 )
 
-# ==========================================
-# 现代化 UI 样式表 (QSS)
-# ==========================================
 MODERN_QSS = """
-QMainWindow {
-    background-color: #f5f6f8;
-}
-QTabWidget::pane {
-    border: 1px solid #e0e0e0;
-    background-color: #ffffff;
-    border-radius: 8px;
-    margin-top: 5px;
-}
-QTabBar::tab {
-    background: transparent;
-    padding: 10px 20px;
-    margin-right: 5px;
-    font-size: 14px;
-    font-weight: 500;
-    color: #555;
-    border-bottom: 3px solid transparent;
-}
-QTabBar::tab:selected {
-    color: #0078d4;
-    border-bottom: 3px solid #0078d4;
-}
-QTabBar::tab:hover:!selected {
-    color: #333;
-    border-bottom: 3px solid #ccc;
-}
-QGroupBox {
-    font-weight: bold;
-    border: 1px solid #e0e0e0;
-    border-radius: 6px;
-    margin-top: 12px;
-    padding-top: 15px;
-    background-color: #ffffff;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    subcontrol-position: top left;
-    padding: 0 5px;
-    color: #333;
-}
-QLineEdit, QPlainTextEdit {
-    border: 1px solid #ccc;
-    border-radius: 6px;
-    padding: 6px;
-    background-color: #fafafa;
-    font-size: 14px;
-}
-QLineEdit:focus, QPlainTextEdit:focus {
-    border: 1px solid #0078d4;
-    background-color: #ffffff;
-}
-QPushButton {
-    background-color: #ffffff;
-    border: 1px solid #ccc;
-    border-radius: 6px;
-    padding: 8px 16px;
-    font-size: 14px;
-    color: #333;
-}
-QPushButton:hover {
-    background-color: #f0f0f0;
-    border-color: #bbb;
-}
-QPushButton:disabled {
-    background-color: #e0e0e0;
-    color: #999;
-}
-QPushButton#primaryBtn {
-    background-color: #0078d4;
-    color: white;
-    border: none;
-    font-weight: bold;
-}
-QPushButton#primaryBtn:hover {
-    background-color: #005a9e;
-}
-QPushButton#primaryBtn:disabled {
-    background-color: #99c5ec;
-}
+QMainWindow { background-color: #f5f6f8; }
+QTabWidget::pane { border: 1px solid #e0e0e0; background-color: #ffffff; border-radius: 8px; margin-top: 5px; }
+QTabBar::tab { background: transparent; padding: 10px 20px; margin-right: 5px; font-size: 14px; font-weight: 500; color: #555; border-bottom: 3px solid transparent; }
+QTabBar::tab:selected { color: #0078d4; border-bottom: 3px solid #0078d4; }
+QTabBar::tab:hover:!selected { color: #333; border-bottom: 3px solid #ccc; }
+QGroupBox { font-weight: bold; border: 1px solid #e0e0e0; border-radius: 6px; margin-top: 12px; padding-top: 15px; background-color: #ffffff; }
+QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; padding: 0 5px; color: #333; }
+QLineEdit, QPlainTextEdit { border: 1px solid #ccc; border-radius: 6px; padding: 6px; background-color: #fafafa; font-size: 14px; }
+QLineEdit:focus, QPlainTextEdit:focus { border: 1px solid #0078d4; background-color: #ffffff; }
+QPushButton { background-color: #ffffff; border: 1px solid #ccc; border-radius: 6px; padding: 8px 16px; font-size: 14px; color: #333; }
+QPushButton:hover { background-color: #f0f0f0; border-color: #bbb; }
+QPushButton:disabled { background-color: #e0e0e0; color: #999; }
+QPushButton#primaryBtn { background-color: #0078d4; color: white; border: none; font-weight: bold; }
+QPushButton#primaryBtn:hover { background-color: #005a9e; }
+QPushButton#primaryBtn:disabled { background-color: #99c5ec; }
 """
 
 
@@ -128,40 +60,49 @@ class GenerateWorker(QThread):
             self.failed.emit(f"未预期的错误：{exc}")
 
 
-# ==========================================
-# 自定义控件：图片拖拽预览区
-# ==========================================
-class ImageDropArea(QLabel):
+class ImageDropArea(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
-        self.setAlignment(Qt.AlignCenter)
-        self.setMinimumSize(300, 300)
+        self.setObjectName("ImageDropArea")
         self.image_path = ""
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        
+        self.image_label = QLabel(self)
+        self.image_label.setAlignment(Qt.AlignCenter)
+        # 限制图片最大尺寸，不让它无限制撑大
+        self.image_label.setMaximumSize(500, 500) 
+        
+        self.info_label = QLabel(self)
+        self.info_label.setAlignment(Qt.AlignCenter)
+        self.info_label.setWordWrap(True)
+        
+        layout.addWidget(self.image_label, 1, Qt.AlignCenter)
+        layout.addWidget(self.info_label, 0, Qt.AlignCenter)
+        
         self._set_default_style()
         self.clear_image()
 
     def _set_default_style(self):
         self.setStyleSheet("""
-            QLabel {
+            QWidget#ImageDropArea {
                 border: 2px dashed #b0b0b0;
                 border-radius: 12px;
                 background-color: #f9f9f9;
-                color: #777;
-                font-size: 14px;
             }
         """)
+        self.info_label.setStyleSheet("color: #777; font-size: 13px; border: none; background: transparent;")
+        self.image_label.setStyleSheet("border: none; background: transparent; color: #777; font-size: 15px;")
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
             self.setStyleSheet("""
-                QLabel {
+                QWidget#ImageDropArea {
                     border: 2px dashed #0078d4;
-                    border-radius: 12px;
                     background-color: #e5f1fb;
-                    color: #0078d4;
-                    font-size: 14px;
                 }
             """)
         else:
@@ -182,38 +123,44 @@ class ImageDropArea(QLabel):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.parent()._choose_image()
+            parent = self.parent()
+            while parent and not hasattr(parent, "_choose_image"):
+                parent = parent.parent()
+            if parent:
+                parent._choose_image()
 
     def set_image(self, path: str):
         self.image_path = path
         pixmap = QPixmap(path)
         if not pixmap.isNull():
-            scaled_pixmap = pixmap.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self.setPixmap(scaled_pixmap)
+            scaled_pixmap = pixmap.scaled(self.image_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.image_label.setPixmap(scaled_pixmap)
             self.setToolTip(path)
             
-            # 在图片下方显示原图大小（直观反馈）
             try:
                 file_size_kb = Path(path).stat().st_size / 1024
                 if file_size_kb > 1024:
                     size_text = f"{file_size_kb/1024:.2f} MB"
                 else:
                     size_text = f"{file_size_kb:.0f} KB"
-                self.setText(f"\n\n原图大小：{size_text}\n发送时将自动压缩至 100KB 以内")
+                self.info_label.setText(f"原图大小：{size_text}\n发送时裁切至 512px 并压至 40KB 以内")
             except:
                 pass
         else:
-            self.setText("图片加载失败")
+            self.image_label.setText("图片加载失败")
 
     def clear_image(self):
         self.image_path = ""
-        self.setPixmap(QPixmap())
-        self.setText("📸\n\n将图片拖拽至此\n或点击下方【浏览】按钮\n\n支持 PNG、JPG、WebP\n(发送时自动压缩至 100KB 以内)")
+        self.image_label.clear()
+        self.image_label.setText("📸\n\n将图片拖拽至此\n或点击下方【浏览】按钮")
+        self.info_label.setText("支持 PNG、JPG、WebP\n发送时进行极限压缩 (512px / ~40KB)")
+
+    def resizeEvent(self, event):
+        if self.image_path:
+            self.set_image(self.image_path)
+        super().resizeEvent(event)
 
 
-# ==========================================
-# 页面基类：精简后的界面
-# ==========================================
 class TaskPage(QWidget):
     def __init__(self, mode: str, title: str, rule_items: list[tuple[str, str]] | None = None):
         super().__init__()
@@ -258,7 +205,7 @@ class TaskPage(QWidget):
 
             self.splitter.addWidget(self.image_drop)
             self.splitter.addWidget(right_widget)
-            self.splitter.setSizes([500, 700])
+            self.splitter.setSizes([450, 750])
         else:
             input_group = QGroupBox("编辑要求 / 提示词输入")
             input_layout = QVBoxLayout(input_group)
@@ -317,9 +264,6 @@ class TaskPage(QWidget):
             Path(filename).write_text(content, encoding="utf-8")
 
 
-# ==========================================
-# 主窗口
-# ==========================================
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
