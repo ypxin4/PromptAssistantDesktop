@@ -11,7 +11,7 @@ from PIL import Image
 
 
 class ModelError(RuntimeError):
-    """模型接口调用错误。"""
+    pass
 
 
 class ModelClient:
@@ -43,10 +43,7 @@ class ModelClient:
         if not base_url:
             raise ModelError("Base URL 不能为空")
 
-        endpoint = (
-            base_url if base_url.endswith("/chat/completions") 
-            else f"{base_url}/chat/completions"
-        )
+        endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
 
         headers = {"Content-Type": "application/json"}
         api_key = str(self.config.get("api_key", "")).strip()
@@ -65,26 +62,30 @@ class ModelClient:
         else:
             user_message = {"role": "user", "content": user_text}
 
+        # 基础 Payload
         payload: dict[str, Any] = {
             "model": self.config.get("model", ""),
             "messages": [
                 {"role": "system", "content": system_prompt},
                 user_message,
             ],
-            "temperature": float(self.config.get("temperature", 0.7)),
             "stream": True,
         }
 
-        if self.config.get("enable_advanced_params", True):
-            payload["max_tokens"] = int(self.config.get("max_tokens", 4096))
+        # 合并用户自定义的高级参数 (如思考模式)
+        custom_payload_str = str(self.config.get("custom_payload", "")).strip()
+        if custom_payload_str:
+            try:
+                custom_data = json.loads(custom_payload_str)
+                if isinstance(custom_data, dict):
+                    payload.update(custom_data)
+            except json.JSONDecodeError:
+                print(f"警告：自定义参数不是合法的 JSON 格式，已忽略。输入内容: {custom_payload_str}")
 
         try:
             response = self.session.post(
-                endpoint,
-                headers=headers,
-                json=payload,
-                timeout=float(self.config.get("timeout", 180)),
-                stream=True,
+                endpoint, headers=headers, json=payload,
+                timeout=float(self.config.get("timeout", 180)), stream=True,
             )
         except requests.RequestException as exc:
             raise ModelError(f"网络请求失败：{exc}") from exc
@@ -105,7 +106,8 @@ class ModelClient:
                     choices = data.get("choices") or []
                     if choices:
                         delta = choices[0].get("delta", {})
-                        content_piece = delta.get("content", "")
+                        # 优先获取思考过程(reasoning_content)或正文(content)
+                        content_piece = delta.get("content") or delta.get("reasoning_content", "")
                         if content_piece:
                             yield content_piece
                 except json.JSONDecodeError:
@@ -136,11 +138,16 @@ class ModelClient:
             "model": self.config.get("model", ""),
             "messages": messages,
             "stream": True,
-            "options": {
-                "temperature": float(self.config.get("temperature", 0.7)),
-                "num_predict": int(self.config.get("max_tokens", 4096)),
-            },
         }
+
+        custom_payload_str = str(self.config.get("custom_payload", "")).strip()
+        if custom_payload_str:
+            try:
+                custom_data = json.loads(custom_payload_str)
+                if isinstance(custom_data, dict):
+                    payload.update(custom_data)
+            except json.JSONDecodeError:
+                pass
 
         try:
             response = self.session.post(
@@ -160,7 +167,7 @@ class ModelClient:
                 if data.get("error"):
                     raise ModelError(str(data["error"]))
                 message = data.get("message") or {}
-                content_piece = message.get("content", "")
+                content_piece = message.get("content") or message.get("thinking", "")
                 if content_piece:
                     yield content_piece
                 if data.get("done"):
@@ -175,44 +182,33 @@ class ModelClient:
             raise ModelError(f"图片不存在：{path}")
 
         try:
-            original_size_kb = path.stat().st_size / 1024
             img = Image.open(path)
-            
             if img.mode != "RGB":
                 img = img.convert("RGB")
 
-            # 极限压缩：强制最长边为 512px (AI 视觉识别的最佳性价比尺寸)
             max_dim = 512
             if max(img.size) > max_dim:
                 img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
 
-            target_bytes = 40 * 1024  # 压缩到 40KB 以内
+            target_bytes = 40 * 1024  # 40KB
             quality = 80
-
             buffer = io.BytesIO()
             
             while True:
                 buffer.seek(0)
                 buffer.truncate()
                 img.save(buffer, format="JPEG", quality=quality, optimize=True)
-                size = len(buffer.getvalue())
-
-                if size <= target_bytes:
+                if len(buffer.getvalue()) <= target_bytes:
                     break
-
                 if quality > 20:
                     quality -= 10
                 else:
                     width, height = img.size
-                    new_width = int(width * 0.85)
-                    new_height = int(height * 0.85)
+                    new_width, new_height = int(width * 0.85), int(height * 0.85)
                     if new_width < 100 or new_height < 100:
                         break
                     img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
                     quality = 70
-
-            final_size_kb = len(buffer.getvalue()) / 1024
-            print(f"[极限压缩] 原始: {original_size_kb:.1f}KB -> 最终: {final_size_kb:.1f}KB, 尺寸: {img.size}")
 
             encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
             return "image/jpeg", encoded
