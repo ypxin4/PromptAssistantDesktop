@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import base64
+import io
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
 from PySide6.QtCore import QThread, Qt, Signal
-from PySide6.QtGui import QGuiApplication, QPixmap, QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QGuiApplication, QPixmap, QDragEnterEvent, QDropEvent, QImage
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -39,21 +42,61 @@ QPushButton#primaryBtn:disabled { background-color: #99c5ec; }
 """
 
 
+# 独立的压缩函数，供 UI 线程调用
+def compress_image(path: str) -> tuple[str, str, QPixmap, float]:
+    img = Image.open(path)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+
+    max_dim = 512
+    if max(img.size) > max_dim:
+        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+    target_bytes = 40 * 1024
+    quality = 80
+    buffer = io.BytesIO()
+    
+    while True:
+        buffer.seek(0)
+        buffer.truncate()
+        img.save(buffer, format="JPEG", quality=quality, optimize=True)
+        if len(buffer.getvalue()) <= target_bytes:
+            break
+        if quality > 20:
+            quality -= 10
+        else:
+            width, height = img.size
+            new_width, new_height = int(width * 0.85), int(height * 0.85)
+            if new_width < 100 or new_height < 100:
+                break
+            img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
+            quality = 70
+
+    final_bytes = buffer.getvalue()
+    final_size_kb = len(final_bytes) / 1024
+    
+    qimg = QImage.fromData(final_bytes)
+    pixmap = QPixmap.fromImage(qimg)
+    base64_str = base64.b64encode(final_bytes).decode("ascii")
+    
+    return "image/jpeg", base64_str, pixmap, final_size_kb
+
+
 class GenerateWorker(QThread):
     chunk_received = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, config: dict[str, Any], system_prompt: str, user_text: str, images: list[str]):
+    def __init__(self, config: dict[str, Any], system_prompt: str, user_text: str, images_data: list[tuple[str, str]]):
         super().__init__()
         self.config = dict(config)
         self.system_prompt = system_prompt
         self.user_text = user_text
-        self.images = list(images)
+        self.images_data = list(images_data)
 
     def run(self):
         try:
             client = ModelClient(self.config)
-            for chunk in client.chat_stream(self.system_prompt, self.user_text, self.images):
+            for chunk in client.chat_stream(self.system_prompt, self.user_text, self.images_data):
                 self.chunk_received.emit(chunk)
         except ModelError as exc:
             self.failed.emit(str(exc))
@@ -123,21 +166,27 @@ class ImageDropArea(QWidget):
             try:
                 file_size_kb = Path(path).stat().st_size / 1024
                 size_text = f"{file_size_kb/1024:.2f} MB" if file_size_kb > 1024 else f"{file_size_kb:.0f} KB"
-                self.info_label.setText(f"原图大小：{size_text}\n发送时裁切至 512px 并压至 40KB 以内")
+                self.info_label.setText(f"原图大小：{size_text}\n点击运行后将进行极速压缩")
             except:
                 pass
         else:
             self.image_label.setText("图片加载失败")
 
+    def show_compressed_image(self, pixmap: QPixmap, size_kb: float):
+        scaled_pixmap = pixmap.scaled(self.image_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.image_label.setPixmap(scaled_pixmap)
+        self.info_label.setText(f"✅ 已压缩至 {size_kb:.1f} KB\n正在交由 AI 分析...")
+
     def clear_image(self):
         self.image_path = ""
         self.image_label.clear()
         self.image_label.setText("📸\n\n将图片拖拽至此\n或点击下方【浏览】按钮")
-        self.info_label.setText("支持 PNG、JPG、WebP\n发送时进行极限压缩 (512px / ~40KB)")
+        self.info_label.setText("支持 PNG、JPG、WebP\n点击运行后自动极速压缩 (512px / ~40KB)")
 
     def resizeEvent(self, event):
         if self.image_path:
-            self.set_image(self.image_path)
+            # 避免缩略图在拉伸窗口时被重新强制覆盖为原图
+            pass
         super().resizeEvent(event)
 
 
@@ -360,7 +409,6 @@ class MainWindow(QMainWindow):
         self.api_key_edit = QLineEdit(self.api_key)
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
 
-        # 新增：自定义 JSON 参数输入框
         self.custom_payload_edit = QPlainTextEdit()
         self.custom_payload_edit.setPlaceholderText('例如：\n{"enable_thinking": true}\n或\n{"thinking": {"type": "enabled"}}')
         self.custom_payload_edit.setMaximumHeight(100)
@@ -386,7 +434,6 @@ class MainWindow(QMainWindow):
         return page
 
     def _save_settings(self):
-        # 校验 JSON 是否合法
         custom_payload = self.custom_payload_edit.toPlainText().strip()
         if custom_payload:
             try:
@@ -460,9 +507,32 @@ class MainWindow(QMainWindow):
 
         for btn in self.generate_buttons:
             btn.setEnabled(False)
-        page.generate_button.setText("正在生成，请稍候...")
+        
+        # ====== 压缩与视觉反馈 ======
+        images_data = []
+        if images:
+            page.generate_button.setText("正在压缩图片...")
+            QApplication.processEvents() # 强制刷新 UI，让文字和动画立即出现
+            
+            try:
+                for img_path in images:
+                    mime, b64, pixmap, size_kb = compress_image(img_path)
+                    images_data.append((mime, b64))
+                    if page.mode == "caption":
+                        # 将左侧预览区替换为实际压缩后的图像，并更新提示
+                        page.image_drop.show_compressed_image(pixmap, size_kb)
+            except Exception as e:
+                QMessageBox.critical(self, "图片处理失败", str(e))
+                for btn in self.generate_buttons:
+                    btn.setEnabled(True)
+                page.generate_button.setText(page.original_btn_text)
+                return
+        # ==========================
 
-        self.worker = GenerateWorker(request_config, system_prompt, user_text, images)
+        page.generate_button.setText("正在生成，请稍候...")
+        QApplication.processEvents()
+
+        self.worker = GenerateWorker(request_config, system_prompt, user_text, images_data)
         self.worker.chunk_received.connect(self._generation_chunk)
         self.worker.failed.connect(self._generation_failed)
         self.worker.finished.connect(lambda: self._generation_finished(page))
