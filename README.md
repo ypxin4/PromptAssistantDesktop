@@ -1,1 +1,1 @@
-# PromptAssistantDesktop
+ComfyUI中提示词小助手插件改版来的桌面端，还在调整中。
