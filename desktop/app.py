@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QSplitter, QTabWidget, QVBoxLayout, QWidget, QInputDialog
+    QSplitter, QTabWidget, QVBoxLayout, QWidget, QInputDialog,
+    QSizePolicy  # <--- 就是漏掉了这个！
 )
 
 from core.model_client import ModelClient, ModelError
@@ -113,15 +114,14 @@ class ImageDropArea(QWidget):
         self.setAcceptDrops(True)
         self.setObjectName("ImageDropArea")
         self.image_path = ""
-        self.current_pixmap: QPixmap | None = None  # 记录当前的原始 QPixmap
+        self.current_pixmap: QPixmap | None = None
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         
-        # 去掉最大尺寸限制，让它填满左侧
         self.image_label = QLabel(self)
         self.image_label.setAlignment(Qt.AlignCenter)
-        self.image_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored) # 让图片随窗口自适应
+        self.image_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         
         self.info_label = QLabel(self)
         self.info_label.setAlignment(Qt.AlignCenter)
@@ -166,7 +166,6 @@ class ImageDropArea(QWidget):
                 parent._choose_image()
 
     def _update_pixmap(self):
-        """根据 Label 当前实际大小，重新渲染高清预览"""
         if self.current_pixmap and not self.current_pixmap.isNull():
             scaled = self.current_pixmap.scaled(
                 self.image_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
@@ -190,7 +189,6 @@ class ImageDropArea(QWidget):
             self.image_label.setText("图片加载失败")
 
     def show_compressed_image(self, compressed_pixmap: QPixmap, size_kb: float):
-        """用实际发给 API 的压缩图替换预览区"""
         self.current_pixmap = compressed_pixmap
         self._update_pixmap()
         self.info_label.setText(f"✅ 已极限压缩至 {size_kb:.1f} KB\n(发送给 AI 的就是这张图)\n正在分析中...")
@@ -203,7 +201,6 @@ class ImageDropArea(QWidget):
         self.info_label.setText("支持 PNG、JPG、WebP\n点击运行后自动极速压缩 (512px / ~40KB)")
 
     def resizeEvent(self, event):
-        # 窗口拉伸时，保持比例填充，防止图片拉伸变形
         self._update_pixmap()
         super().resizeEvent(event)
 
@@ -246,7 +243,7 @@ class TaskPage(QWidget):
             right_layout.addWidget(self.output_edit, 2)
             self.splitter.addWidget(self.image_drop)
             self.splitter.addWidget(right_widget)
-            self.splitter.setSizes([500, 700]) # 稍微放大左侧比例
+            self.splitter.setSizes([500, 700])
         else:
             input_group = QGroupBox("编辑要求 / 提示词输入")
             input_layout = QVBoxLayout(input_group)
@@ -635,20 +632,17 @@ class MainWindow(QMainWindow):
         
         images_data = []
         if images:
-            # 1. 按钮变为“正在压缩...”
             page.generate_button.setText("正在压缩图片...")
-            QApplication.processEvents() # 强制刷新 UI
+            QApplication.processEvents()
             
             try:
                 for img_path in images:
-                    # 执行压缩（这里会耗时零点几秒）
                     mime, b64, pixmap, size_kb = compress_image(img_path)
                     images_data.append((mime, b64))
                     
                     if page.mode == "caption":
-                        # 2. 压缩完成，立刻把左侧大图替换为这张压缩后的小图
                         page.image_drop.show_compressed_image(pixmap, size_kb)
-                        QApplication.processEvents() # 再次强制刷新，让你看清楚换图了
+                        QApplication.processEvents()
             except Exception as e:
                 QMessageBox.critical(self, "图片处理失败", str(e))
                 for btn in self.generate_buttons:
@@ -656,7 +650,6 @@ class MainWindow(QMainWindow):
                 page.generate_button.setText(page.original_btn_text)
                 return
 
-        # 3. 准备请求，按钮变为“正在生成...”
         page.generate_button.setText("正在生成，请稍候...")
         QApplication.processEvents()
 
