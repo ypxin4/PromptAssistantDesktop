@@ -46,50 +46,56 @@ QPushButton#dangerBtn { background-color: #dc3545; color: white; border: none; f
 QPushButton#dangerBtn:hover { background-color: #c82333; }
 """
 
+# 设置页「高级参数参考」文本（只读可复制）
+PAYLOAD_REFERENCE = """适用：DeepSeek R1、豆包 Seed（火山方舟）、Claude、GLM 智谱、MiniMax M3
+{"thinking":{"type":"disabled"}}
 
-class BoundedTextEdit(QPlainTextEdit):
-    """限制文本框向布局索要的尺寸，防止内容增多把窗口越撑越大。"""
+适用：Qwen / QwQ / Qwen3 阿里云千问 API
+{"enable_thinking":false}
 
-    def sizeHint(self):
-        return QSize(320, 160)
+适用：OpenAI GPT-5
+{"reasoning":{"effort":"none"}}
 
-    def minimumSizeHint(self):
-        return QSize(80, 60)
+适用：Ollama（本地 DeepSeek R1、Qwen3）
+{"extra_body":{"thinking":false}}"""
 
 
 def compress_image(path: str) -> tuple[str, str, QPixmap, float]:
-    max_dim = 512
-    target_bytes = 40 * 1024
-
+    """把图片压缩到 512px / ~40KB；小图或压缩后更大时直接回退原图。"""
     original_bytes = Path(path).read_bytes()
+    original_size = len(original_bytes)
+
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }
+    original_mime = mime_map.get(Path(path).suffix.lower(), "image/jpeg")
 
     img = Image.open(io.BytesIO(original_bytes))
-    orig_format = (img.format or "").upper()
-    mime_map = {
-        "PNG": "image/png",
-        "JPEG": "image/jpeg",
-        "WEBP": "image/webp",
-        "GIF": "image/gif",
-    }
-    orig_mime = mime_map.get(orig_format, "image/jpeg")
+    img.load()
+    original_width, original_height = img.size
 
-    def make_result(data: bytes, mime: str) -> tuple[str, str, QPixmap, float]:
-        qimg = QImage.fromData(data)
+    def _original_result() -> tuple[str, str, QPixmap, float]:
+        qimg = QImage.fromData(original_bytes)
         pixmap = QPixmap.fromImage(qimg)
-        b64 = base64.b64encode(data).decode("ascii")
-        return mime, b64, pixmap, len(data) / 1024
+        base64_str = base64.b64encode(original_bytes).decode("ascii")
+        return original_mime, base64_str, pixmap, original_size / 1024
 
-    # 1) 原图本来就小：原样使用，绝不重编码放大
-    if len(original_bytes) <= target_bytes and max(img.size) <= max_dim:
-        return make_result(original_bytes, orig_mime)
+    # 小图（≤40KB 且最大边 ≤512px）无需重编码，直接用原图，避免“越压越大”
+    if original_size <= 40 * 1024 and max(original_width, original_height) <= 512:
+        return _original_result()
 
-    # 2) 需要压缩
-    if img.mode not in ("RGB", "L"):
-        img = img.convert("RGB")  # JPEG 不支持透明通道
+    if img.mode != "RGB":
+        img = img.convert("RGB")
 
+    max_dim = 512
     if max(img.size) > max_dim:
         img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
 
+    target_bytes = 40 * 1024
     quality = 80
     buffer = io.BytesIO()
 
@@ -109,13 +115,29 @@ def compress_image(path: str) -> tuple[str, str, QPixmap, float]:
             img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
             quality = 70
 
-    compressed_bytes = buffer.getvalue()
+    final_bytes = buffer.getvalue()
 
-    # 3) 关键保护：压缩后若反而更大，回退原图
-    if len(compressed_bytes) >= len(original_bytes):
-        return make_result(original_bytes, orig_mime)
+    # 压缩后反而比原图大，则回退原图
+    if len(final_bytes) >= original_size:
+        return _original_result()
 
-    return make_result(compressed_bytes, "image/jpeg")
+    final_size_kb = len(final_bytes) / 1024
+
+    qimg = QImage.fromData(final_bytes)
+    pixmap = QPixmap.fromImage(qimg)
+    base64_str = base64.b64encode(final_bytes).decode("ascii")
+
+    return "image/jpeg", base64_str, pixmap, final_size_kb
+
+
+class BoundedTextEdit(QPlainTextEdit):
+    """固定 sizeHint，避免文本内容把窗口越撑越高。"""
+
+    def sizeHint(self) -> QSize:
+        return QSize(320, 160)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(80, 60)
 
 
 class GenerateWorker(QThread):
@@ -147,21 +169,21 @@ class ImageDropArea(QWidget):
         self.setObjectName("ImageDropArea")
         self.image_path = ""
         self.current_pixmap: QPixmap | None = None
-        
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
-        
+
         self.image_label = QLabel(self)
         self.image_label.setAlignment(Qt.AlignCenter)
         self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.image_label.setMinimumSize(1, 1)  # 防止图片尺寸撑大最小高度
-        
+        self.image_label.setMinimumSize(1, 1)
+
         self.info_label = QLabel(self)
         self.info_label.setAlignment(Qt.AlignCenter)
         self.info_label.setWordWrap(True)
         self.info_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self.info_label.setFixedHeight(50)  # 固定高度，任何状态都不再改变
-        
+        self.info_label.setFixedHeight(50)
+
         layout.addWidget(self.image_label, 1)
         layout.addWidget(self.info_label, 0)
         self._set_default_style()
@@ -216,14 +238,13 @@ class ImageDropArea(QWidget):
         if not qimg.isNull():
             self.current_pixmap = QPixmap.fromImage(qimg)
             QTimer.singleShot(10, self._update_pixmap)
-            
+
             self.setToolTip(path)
             try:
                 file_size_kb = Path(path).stat().st_size / 1024
                 size_text = f"{file_size_kb/1024:.2f} MB" if file_size_kb > 1024 else f"{file_size_kb:.0f} KB"
-                # 固定两行
                 self.info_label.setText(f"原图大小：{size_text}\n点击运行后将进行极速压缩")
-            except:
+            except Exception:
                 pass
         else:
             self.image_label.setText("图片加载失败")
@@ -231,15 +252,15 @@ class ImageDropArea(QWidget):
     def show_compressed_image(self, compressed_pixmap: QPixmap, size_kb: float):
         self.current_pixmap = compressed_pixmap
         self._update_pixmap()
-        # 固定两行：把“发送给 AI 的就是这张图”合并到第一行，避免多出一行
-        self.info_label.setText(f"✅ 已压缩至 {size_kb:.1f} KB（发送给 AI 的就是这张图）\n正在分析中...")
+        self.info_label.setText(
+            f"✅ 已压缩至 {size_kb:.1f} KB（发送给 AI 的就是这张图）\n正在分析中..."
+        )
 
     def clear_image(self):
         self.image_path = ""
         self.current_pixmap = None
         self.image_label.clear()
         self.image_label.setText("📸\n\n将图片拖拽至此\n或点击下方【浏览】按钮")
-        # 固定两行
         self.info_label.setText("支持 PNG、JPG、WebP\n点击运行后自动极速压缩 (512px / ~40KB)")
 
     def resizeEvent(self, event):
@@ -308,11 +329,10 @@ class TaskPage(QWidget):
         self.generate_button = QPushButton(self.original_btn_text)
         self.generate_button.setObjectName("primaryBtn")
         self.generate_button.setMinimumHeight(40)
-        
-        # 修改复制按钮
+
         self.copy_button = QPushButton("复制结果")
         self.copy_button.clicked.connect(self._copy_result)
-        
+
         save_button = QPushButton("保存结果")
         save_button.clicked.connect(self._save_result)
 
@@ -326,19 +346,18 @@ class TaskPage(QWidget):
         if not content:
             QMessageBox.warning(self, "提示", "当前没有可复制的结果")
             return
-        
-        # 复制到系统剪贴板
+
         QGuiApplication.clipboard().setText(content)
-        
-        # 视觉反馈：变绿，改文字
+
         self.copy_button.setText("✅ 已复制")
-        self.copy_button.setStyleSheet("background-color: #e6f4ea; color: #1e8e3e; border-color: #1e8e3e; font-weight: bold;")
-        
-        # 1.5秒后恢复原状
+        self.copy_button.setStyleSheet(
+            "background-color: #e6f4ea; color: #1e8e3e; border-color: #1e8e3e; font-weight: bold;"
+        )
+
         def reset_button():
             self.copy_button.setText("复制结果")
-            self.copy_button.setStyleSheet("") # 清空内联样式，恢复全局 QSS
-            
+            self.copy_button.setStyleSheet("")
+
         QTimer.singleShot(1500, reset_button)
 
     def _choose_image(self):
@@ -364,7 +383,7 @@ class MainWindow(QMainWindow):
         self.config = load_config()
         self.api_key = get_api_key(self.config)
         self.rules = load_user_rules()
-        
+
         self._auto_clean_rules_once()
 
         self.worker: GenerateWorker | None = None
@@ -372,7 +391,7 @@ class MainWindow(QMainWindow):
         self.generate_buttons: list[QPushButton] = []
         self._build_ui()
 
-        # 锁定窗口，避免内容变化把窗口越撑越大
+        # 固定窗口最小尺寸，并禁止布局反过来撑大窗口
         self.setMinimumSize(1000, 700)
         self.centralWidget().layout().setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
 
@@ -450,7 +469,7 @@ class MainWindow(QMainWindow):
         self.rule_category_combo = QComboBox()
         self.rule_category_combo.addItem("提示词优化规则", "expand_prompts")
         self.rule_category_combo.addItem("图片反推规则", "vision_prompts")
-        
+
         self.rule_combo = QComboBox()
         selector_row.addWidget(self.rule_category_combo)
         selector_row.addWidget(self.rule_combo, 1)
@@ -460,14 +479,14 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.rule_editor, 1)
 
         btn_row = QHBoxLayout()
-        
+
         add_btn = QPushButton("➕ 新增规则")
         add_btn.clicked.connect(self._add_rule)
-        
+
         del_btn = QPushButton("🗑️ 删除当前规则")
         del_btn.setObjectName("dangerBtn")
         del_btn.clicked.connect(self._delete_rule)
-        
+
         save_btn = QPushButton("💾 保存当前修改")
         save_btn.setObjectName("primaryBtn")
         save_btn.clicked.connect(self._save_current_rule)
@@ -476,7 +495,7 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(del_btn)
         btn_row.addStretch()
         btn_row.addWidget(save_btn)
-        
+
         layout.addLayout(btn_row)
 
         self.rule_category_combo.currentIndexChanged.connect(self._populate_rule_combo)
@@ -509,7 +528,7 @@ class MainWindow(QMainWindow):
         rule_id = self.rule_combo.currentData()
         if not rule_id:
             return
-            
+
         group = self.rules.get(group_name)
         if not isinstance(group, dict):
             return
@@ -537,7 +556,7 @@ class MainWindow(QMainWindow):
                 "content": "请在这里输入新的规则内容...",
                 "showIn": ["frontend", "node"]
             }
-            
+
             try:
                 save_user_rules(self.rules)
                 self._populate_rule_combo()
@@ -576,7 +595,7 @@ class MainWindow(QMainWindow):
         self.caption_page.rule_combo.clear()
         for label, rule_id in self._get_prompt_items("vision_prompts"):
             self.caption_page.rule_combo.addItem(label, rule_id)
-            
+
         self.expand_page.rule_combo.clear()
         for label, rule_id in self._get_prompt_items("expand_prompts"):
             self.expand_page.rule_combo.addItem(label, rule_id)
@@ -621,8 +640,52 @@ class MainWindow(QMainWindow):
         note.setStyleSheet("color: #888; margin-top: 10px;")
         note.setWordWrap(True)
         layout.addWidget(note)
+
+        # ===== 高级参数参考（只读，可选中复制） =====
+        ref_box = QGroupBox("高级参数参考（可直接复制）")
+        ref_layout = QVBoxLayout(ref_box)
+        ref_layout.setContentsMargins(12, 22, 12, 12)
+        ref_layout.setSpacing(8)
+
+        self.payload_ref_edit = QPlainTextEdit()
+        self.payload_ref_edit.setReadOnly(True)
+        self.payload_ref_edit.setPlainText(PAYLOAD_REFERENCE)
+        self.payload_ref_edit.setFixedHeight(215)
+        self.payload_ref_edit.setStyleSheet(
+            "QPlainTextEdit { background-color: #fbfbfb; border: 1px solid #e0e0e0;"
+            " border-radius: 6px; padding: 8px;"
+            " font-family: Consolas, 'Courier New', monospace;"
+            " font-size: 13px; color: #333; }"
+        )
+        ref_layout.addWidget(self.payload_ref_edit)
+
+        ref_btn_row = QHBoxLayout()
+        ref_hint = QLabel("可在上方框中选中复制，或点右侧按钮复制全部示例")
+        ref_hint.setStyleSheet("color: #888; font-size: 12px;")
+        ref_btn_row.addWidget(ref_hint, 1)
+
+        self.copy_ref_button = QPushButton("复制全部示例")
+        self.copy_ref_button.clicked.connect(self._copy_payload_reference)
+        ref_btn_row.addWidget(self.copy_ref_button)
+        ref_layout.addLayout(ref_btn_row)
+
+        layout.addWidget(ref_box)
         layout.addStretch()
         return page
+
+    def _copy_payload_reference(self):
+        QGuiApplication.clipboard().setText(PAYLOAD_REFERENCE)
+
+        self.copy_ref_button.setText("✅ 已复制")
+        self.copy_ref_button.setStyleSheet(
+            "background-color: #e6f4ea; color: #1e8e3e; border-color: #1e8e3e; font-weight: bold;"
+        )
+
+        def reset_button():
+            self.copy_ref_button.setText("复制全部示例")
+            self.copy_ref_button.setStyleSheet("")
+
+        QTimer.singleShot(1500, reset_button)
 
     def _save_settings(self):
         custom_payload = self.custom_payload_edit.toPlainText().strip()
@@ -698,17 +761,17 @@ class MainWindow(QMainWindow):
 
         for btn in self.generate_buttons:
             btn.setEnabled(False)
-        
+
         images_data = []
         if images:
             page.generate_button.setText("正在压缩图片...")
             QApplication.processEvents()
-            
+
             try:
                 for img_path in images:
                     mime, b64, pixmap, size_kb = compress_image(img_path)
                     images_data.append((mime, b64))
-                    
+
                     if page.mode == "caption":
                         page.image_drop.show_compressed_image(pixmap, size_kb)
                         QApplication.processEvents()
