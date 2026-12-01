@@ -121,14 +121,16 @@ class ImageDropArea(QWidget):
         
         self.image_label = QLabel(self)
         self.image_label.setAlignment(Qt.AlignCenter)
-        self.image_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        # 核心修改1：让 QLabel 永远试图撑满父容器
+        self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         
         self.info_label = QLabel(self)
         self.info_label.setAlignment(Qt.AlignCenter)
         self.info_label.setWordWrap(True)
         
-        layout.addWidget(self.image_label, 1, Qt.AlignCenter)
-        layout.addWidget(self.info_label, 0, Qt.AlignCenter)
+        # 核心修改2：去掉了 addWidget 里的 Qt.AlignCenter，让 QLabel 占满整个宽高
+        layout.addWidget(self.image_label, 1)
+        layout.addWidget(self.info_label, 0)
         self._set_default_style()
         self.clear_image()
 
@@ -167,14 +169,12 @@ class ImageDropArea(QWidget):
 
     def _update_pixmap(self):
         if self.current_pixmap and not self.current_pixmap.isNull():
-            # 确保左侧框已经有实际尺寸，防止第一张图被原始尺寸撑爆
             if self.image_label.width() > 50 and self.image_label.height() > 50:
                 scaled = self.current_pixmap.scaled(
                     self.image_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
                 )
                 self.image_label.setPixmap(scaled)
             else:
-                # 如果尺寸还没算出来，延迟 50 毫秒再试
                 QTimer.singleShot(50, self._update_pixmap)
 
     def set_image(self, path: str):
@@ -182,8 +182,6 @@ class ImageDropArea(QWidget):
         qimg = QImage(path)
         if not qimg.isNull():
             self.current_pixmap = QPixmap.fromImage(qimg)
-            
-            # 延迟 10 毫秒，等界面的布局计算完毕再渲染第一张图
             QTimer.singleShot(10, self._update_pixmap)
             
             self.setToolTip(path)
