@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
     QSplitter, QTabWidget, QVBoxLayout, QWidget, QInputDialog,
-    QSizePolicy  # <--- 就是漏掉了这个！
+    QSizePolicy
 )
 
 from core.model_client import ModelClient, ModelError
@@ -79,6 +79,7 @@ def compress_image(path: str) -> tuple[str, str, QPixmap, float]:
     final_bytes = buffer.getvalue()
     final_size_kb = len(final_bytes) / 1024
     
+    # 这里生成的 pixmap 就是发给 API 的“低清小图”
     qimg = QImage.fromData(final_bytes)
     pixmap = QPixmap.fromImage(qimg)
     base64_str = base64.b64encode(final_bytes).decode("ascii")
@@ -114,6 +115,7 @@ class ImageDropArea(QWidget):
         self.setAcceptDrops(True)
         self.setObjectName("ImageDropArea")
         self.image_path = ""
+        # 保存用来显示的高质量 QPixmap
         self.current_pixmap: QPixmap | None = None
         
         layout = QVBoxLayout(self)
@@ -166,17 +168,23 @@ class ImageDropArea(QWidget):
                 parent._choose_image()
 
     def _update_pixmap(self):
+        """确保使用最高质量算法缩放，防止模糊"""
         if self.current_pixmap and not self.current_pixmap.isNull():
-            scaled = self.current_pixmap.scaled(
-                self.image_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
-            )
-            self.image_label.setPixmap(scaled)
+            # 必须等组件有实际大小才缩放，否则会缩成一个小点然后被强行放大，导致极糊
+            if self.image_label.width() > 100 and self.image_label.height() > 100:
+                scaled = self.current_pixmap.scaled(
+                    self.image_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+                )
+                self.image_label.setPixmap(scaled)
+            else:
+                self.image_label.setPixmap(self.current_pixmap)
 
     def set_image(self, path: str):
         self.image_path = path
-        self.current_pixmap = QPixmap(path)
-        
-        if not self.current_pixmap.isNull():
+        # 使用 QImage 加载，避免部分 Windows 系统下 QPixmap 直接读文件导致的渲染模糊
+        qimg = QImage(path)
+        if not qimg.isNull():
+            self.current_pixmap = QPixmap.fromImage(qimg)
             self._update_pixmap()
             self.setToolTip(path)
             try:
@@ -189,6 +197,7 @@ class ImageDropArea(QWidget):
             self.image_label.setText("图片加载失败")
 
     def show_compressed_image(self, compressed_pixmap: QPixmap, size_kb: float):
+        """替换为压缩后的图，此时它分辨率极低（512px），拉伸后肉眼可见的变糊"""
         self.current_pixmap = compressed_pixmap
         self._update_pixmap()
         self.info_label.setText(f"✅ 已极限压缩至 {size_kb:.1f} KB\n(发送给 AI 的就是这张图)\n正在分析中...")
@@ -641,6 +650,7 @@ class MainWindow(QMainWindow):
                     images_data.append((mime, b64))
                     
                     if page.mode == "caption":
+                        # 这一步会把原来的高清大图，强行替换成 512px 的压缩小图
                         page.image_drop.show_compressed_image(pixmap, size_kb)
                         QApplication.processEvents()
             except Exception as e:
@@ -681,6 +691,12 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    # 【核心修复】：强制开启 Windows 高 DPI 适配，解决 2K/4K 屏幕下软件整体模糊发虚的问题！
+    if hasattr(Qt, 'AA_EnableHighDpiScaling'):
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    if hasattr(Qt, 'AA_UseHighDpiPixmaps'):
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+
     app = QApplication(sys.argv)
     app.setApplicationName("PromptAssistantDesktop")
     app.setOrganizationName("PromptAssistant")
