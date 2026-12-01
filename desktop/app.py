@@ -48,18 +48,41 @@ QPushButton#dangerBtn:hover { background-color: #c82333; }
 
 
 def compress_image(path: str) -> tuple[str, str, QPixmap, float]:
-    img = Image.open(path)
-    if img.mode != "RGB":
-        img = img.convert("RGB")
-
     max_dim = 512
+    target_bytes = 40 * 1024
+
+    original_bytes = Path(path).read_bytes()
+
+    img = Image.open(io.BytesIO(original_bytes))
+    orig_format = (img.format or "").upper()
+    mime_map = {
+        "PNG": "image/png",
+        "JPEG": "image/jpeg",
+        "WEBP": "image/webp",
+        "GIF": "image/gif",
+    }
+    orig_mime = mime_map.get(orig_format, "image/jpeg")
+
+    def make_result(data: bytes, mime: str) -> tuple[str, str, QPixmap, float]:
+        qimg = QImage.fromData(data)
+        pixmap = QPixmap.fromImage(qimg)
+        b64 = base64.b64encode(data).decode("ascii")
+        return mime, b64, pixmap, len(data) / 1024
+
+    # 1) 原图本来就小：原样使用，绝不重编码放大
+    if len(original_bytes) <= target_bytes and max(img.size) <= max_dim:
+        return make_result(original_bytes, orig_mime)
+
+    # 2) 需要压缩
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")  # JPEG 不支持透明通道
+
     if max(img.size) > max_dim:
         img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
 
-    target_bytes = 40 * 1024
     quality = 80
     buffer = io.BytesIO()
-    
+
     while True:
         buffer.seek(0)
         buffer.truncate()
@@ -76,14 +99,13 @@ def compress_image(path: str) -> tuple[str, str, QPixmap, float]:
             img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
             quality = 70
 
-    final_bytes = buffer.getvalue()
-    final_size_kb = len(final_bytes) / 1024
-    
-    qimg = QImage.fromData(final_bytes)
-    pixmap = QPixmap.fromImage(qimg)
-    base64_str = base64.b64encode(final_bytes).decode("ascii")
-    
-    return "image/jpeg", base64_str, pixmap, final_size_kb
+    compressed_bytes = buffer.getvalue()
+
+    # 3) 关键保护：压缩后若反而更大，回退原图
+    if len(compressed_bytes) >= len(original_bytes):
+        return make_result(original_bytes, orig_mime)
+
+    return make_result(compressed_bytes, "image/jpeg")
 
 
 class GenerateWorker(QThread):
