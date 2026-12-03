@@ -255,8 +255,7 @@ class ImageDropArea(QWidget):
         qimg = QImage(path)
         if not qimg.isNull():
             self.current_pixmap = QPixmap.fromImage(qimg)
-            QTimer.singleShot(10, self._update_pixmap)
-
+            
             self.setToolTip(path)
             try:
                 file_size_kb = Path(path).stat().st_size / 1024
@@ -264,13 +263,20 @@ class ImageDropArea(QWidget):
                 self.info_label.setText(f"原图大小：{size_text}\n点击运行后将进行极速压缩")
             except:
                 pass
+                
+            # 先设置文本撑开布局，延迟更新图片防止瞬间跳动
+            QTimer.singleShot(10, self._update_pixmap)
         else:
             self.image_label.setText("图片加载失败")
 
     def show_compressed_image(self, compressed_pixmap: QPixmap, size_kb: float):
         self.current_pixmap = compressed_pixmap
-        self._update_pixmap()
+        
+        # 改为两行显示，并先更新文本
         self.info_label.setText(f"✅ 已极限压缩至 {size_kb:.1f} KB，正在分析中...\n(发送给 AI 的就是这张图)")
+        
+        # 延迟更新图片，避免布局重算导致的跳位
+        QTimer.singleShot(10, self._update_pixmap)
 
     def clear_image(self):
         self.image_path = ""
