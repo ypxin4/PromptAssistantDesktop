@@ -270,7 +270,7 @@ class ImageDropArea(QWidget):
     def show_compressed_image(self, compressed_pixmap: QPixmap, size_kb: float):
         self.current_pixmap = compressed_pixmap
         self._update_pixmap()
-        self.info_label.setText(f"✅ 已极限压缩至 {size_kb:.1f} KB\n(发送给 AI 的就是这张图)\n正在分析中...")
+        self.info_label.setText(f"✅ 已极限压缩至 {size_kb:.1f} KB，正在分析中...\n(发送给 AI 的就是这张图)")
 
     def clear_image(self):
         self.image_path = ""
