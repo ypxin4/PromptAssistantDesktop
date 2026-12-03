@@ -48,36 +48,29 @@ QPushButton#dangerBtn:hover { background-color: #c82333; }
 """
 
 
-PAYLOAD_REFERENCE = """【一、可关闭思考的模型】
+PAYLOAD_REFERENCE = """{"thinking":{"type":"disabled"}}
+适用：DeepSeek、豆包Seed、GLM-5.2及更早、MiniMax-M3、讯飞星火、腾讯混元Hy3、Kimi原生K2.6、百川M2
+差异备注：DeepSeek也可用 {"reasoning":{"effort":"none"}}；豆包Responses可用 reasoning.effort=minimal 关，thinking.type=auto会400；GLM仅5.2及更早，5.3+不可关；MiniMax-M3默认关，adaptive开启，effort被忽略，M3.1-Flash不可关；星火thinking.type可enabled/disabled/auto；混元Hy3优先此码，effort支持none/low/high默认high；Kimi百炼部署改用 enable_thinking:false；百川M2也可thinking_mode=on/off/auto，端点不识别则降reasoning_effort
 
-适用：DeepSeek（R1/V3）、豆包 Seed（火山方舟）、Kimi（K2.6等）、GLM 智谱（GLM-5.2及更早）、MiniMax M3（OpenAI 兼容接口）、讯飞星火（Spark-X2等）
-{"thinking":{"type":"disabled"}}
-
-适用：Qwen / QwQ / Qwen3 阿里云千问、文心一言（ERNIE 4.5-VL等）
 {"enable_thinking":false}
+适用：Qwen/QwQ/Qwen3、文心ERNIE 4.5-VL等、Kimi百炼部署k2.6/k3.1-pro
+差异备注：Qwen默认true，effort映射 none→关，minimal/low→low，medium/high→high，xhigh/max→xhigh，enable_thinking未来可能弃用；ERNIE关思考主要靠此，effort=none不能关，ERNIE-5.5-flash-preview传false/none会400；Kimi百炼原生API用thinking.type，k3.1-pro关思考会降质量建议保持开
 
-适用：腾讯混元（Hy3 / Hy4）⚠️注意：混元的关闭值为 no_think
 {"reasoning_effort":"no_think"}
+适用：腾讯混元Hy4
+差异备注：仅high默认开和no_think关两档，传none报错；Hy3不适用，用thinking.disabled
 
-
-【二、不可关闭思考的模型（强制推理，仅支持调节档位）】
-注：以下模型传入 disabled 或 none 会直接报 400 错误，只能降至最低档位。
-
-适用：GLM-5.3 / 5.3-FLASH（传 disabled 报错）
-档位：low / high / max（默认 max）
 {"reasoning_effort":"low"}
+适用：GLM-5.3/5.3-FLASH/5.3-FLASHX/5.4、MiniMax-M3.1-Flash、Kimi K3/K3.1-Pro/K3.1-Pro-Highspeed、阶跃Step-3.7-Flash/Step-5-Preview
+差异备注：均不可关闭，传disabled/none报错，此码为最低档示例；GLM档位low/high/max默认max；MiniMax档位low/medium/high/xhigh/max默认max，none不支持；Kimi档位low/high/max默认max，切档破坏prefix-cache；阶跃档位low/medium/high默认开不可关，Step-3.5-Flash-2603仅low/high
 
-适用：MiniMax-M3.1-Flash（传 disabled 或 none 报错 400）
-档位：low / medium / high / xhigh / max（默认 max）
-{"reasoning_effort":"low"}
+{"reasoning_effort":"minimal"}
+适用：商汤日日新6.8-Flash
+差异备注：不可关闭，thinking.type仅enabled，传none无效；档位minimal/low/medium/high/xhigh/max默认high；6.8-Flash Lite可关
 
-适用：Kimi K3 系列（始终推理，传关闭参数无效）
-档位：low / high / max（默认 max）
-{"reasoning_effort":"low"}
+不可关闭无统一关闭代码：文心ERNIE-5.5-flash-preview，传enable_thinking:false或effort=none会400，档位以文档为准
 
-适用：商汤日日新 6.8-Flash（thinking.type 仅支持 enabled）
-档位：仅支持开启；可通过 reasoning_effort 降低强度
-{"reasoning_effort":"low"}"""
+附：零一万物、360智脑、昆仑万维天工公开文档未见明确关闭/档位参数，需实测端点
 
 
 def _mime_for_format(fmt: str) -> str:
