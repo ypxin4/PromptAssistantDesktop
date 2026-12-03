@@ -71,6 +71,7 @@ PAYLOAD_REFERENCE = """{"thinking":{"type":"disabled"}}
 不可关闭无统一关闭代码：文心ERNIE-5.5-flash-preview，传enable_thinking:false或effort=none会400，档位以文档为准
 
 附：零一万物、360智脑、昆仑万维天工公开文档未见明确关闭/档位参数，需实测端点
+"""
 
 
 def _mime_for_format(fmt: str) -> str:
