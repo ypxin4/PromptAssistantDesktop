@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import re
@@ -9,12 +10,11 @@ import subprocess
 import time
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from PySide6.QtCore import QThread, Qt, Signal, QTimer
+from PySide6.QtCore import QThread, Qt, Signal, QTimer, QBuffer
 from PySide6.QtGui import QGuiApplication, QPixmap, QDragEnterEvent, QDropEvent, QImage
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog,
@@ -65,6 +65,50 @@ def set_web_drop_dir(path: Path):
     config = load_config()
     config["web_drop_dir"] = str(path)
     save_config(config)
+
+
+def _format_to_ext(fmt: str | None) -> str:
+    fmt = (fmt or "PNG").upper()
+    return {
+        "JPEG": "jpg", "JPG": "jpg", "PNG": "png",
+        "WEBP": "webp", "GIF": "gif", "BMP": "bmp",
+    }.get(fmt, "png")
+
+
+def save_web_drop_bytes(data: bytes) -> Path | None:
+    """保存网页拖拽图片（自动去重）。
+
+    - 用「解码后的像素」算 SHA256 作为文件名，同一张图只会保留一份；
+    - 目录里已存在同哈希文件时直接复用，不再新增；
+    - 若不是有效图片则返回 None，由调用方决定提示或跳过。
+    """
+    if not data:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()
+            fmt = im.format
+            key = hashlib.sha256(im.convert("RGBA").tobytes()).hexdigest()[:32]
+    except Exception:
+        return None
+
+    drop_dir = get_web_drop_dir()
+    drop_dir.mkdir(parents=True, exist_ok=True)
+
+    # 命中已有文件（兼容旧的时间戳命名）则直接复用
+    for exist in drop_dir.glob(f"web_drop_*{key}*"):
+        if exist.is_file() and exist.suffix != ".part" and exist.stat().st_size > 0:
+            return exist
+
+    path = drop_dir / f"web_drop_{key}.{_format_to_ext(fmt)}"
+    try:
+        tmp = path.with_name(path.name + ".part")
+        tmp.write_bytes(data)
+        tmp.replace(path)  # 原子写入，避免产生半截文件
+    except Exception:
+        return None
+    return path
 
 
 def open_directory(path: Path):
@@ -321,13 +365,13 @@ class ImageDropArea(QWidget):
         if self.mimeData.hasImage():
             qimg = QImage(self.mimeData.imageData())
             if not qimg.isNull():
-                drop_dir = get_web_drop_dir()
-                drop_dir.mkdir(parents=True, exist_ok=True)
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                tmp_path = drop_dir / f"web_drop_{timestamp}.png"
-                qimg.save(str(tmp_path), "PNG")
-                self.set_image(str(tmp_path))
-                return True
+                buf = QBuffer()
+                buf.open(QBuffer.ReadWrite)
+                qimg.save(buf, "PNG")
+                path = save_web_drop_bytes(bytes(buf.data()))
+                if path is not None:
+                    self.set_image(str(path))
+                    return True
         return False
 
     def _try_from_urls(self) -> bool:
@@ -351,18 +395,10 @@ class ImageDropArea(QWidget):
                     )
                     with urllib.request.urlopen(req, timeout=10) as resp:
                         data = resp.read()
-                    drop_dir = get_web_drop_dir()
-                    drop_dir.mkdir(parents=True, exist_ok=True)
-                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    tmp_path = drop_dir / f"web_drop_{timestamp}.png"
-                    tmp_path.write_bytes(data)
-                    try:
-                        with Image.open(tmp_path) as _test:
-                            _test.verify()
-                        self.set_image(str(tmp_path))
+                    saved = save_web_drop_bytes(data)
+                    if saved is not None:
+                        self.set_image(str(saved))
                         return True
-                    except Exception:
-                        tmp_path.unlink(missing_ok=True)
                 except Exception:
                     pass
         return False
@@ -393,18 +429,10 @@ class ImageDropArea(QWidget):
                         )
                         with urllib.request.urlopen(req, timeout=10) as resp:
                             data = resp.read()
-                        drop_dir = get_web_drop_dir()
-                        drop_dir.mkdir(parents=True, exist_ok=True)
-                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        tmp_path = drop_dir / f"web_drop_{timestamp}.png"
-                        tmp_path.write_bytes(data)
-                        try:
-                            with Image.open(tmp_path) as _test:
-                                _test.verify()
-                            self.set_image(str(tmp_path))
+                        saved = save_web_drop_bytes(data)
+                        if saved is not None:
+                            self.set_image(str(saved))
                             return True
-                        except Exception:
-                            tmp_path.unlink(missing_ok=True)
                     except Exception:
                         pass
         return False
@@ -433,19 +461,11 @@ class ImageDropArea(QWidget):
                 )
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     data = resp.read()
-                drop_dir = get_web_drop_dir()
-                drop_dir.mkdir(parents=True, exist_ok=True)
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                tmp_path = drop_dir / f"web_drop_{timestamp}.png"
-                tmp_path.write_bytes(data)
-                try:
-                    with Image.open(tmp_path) as _test:
-                        _test.verify()
-                    self.set_image(str(tmp_path))
+                saved = save_web_drop_bytes(data)
+                if saved is not None:
+                    self.set_image(str(saved))
                     self._set_default_style()
                     return
-                except Exception:
-                    tmp_path.unlink(missing_ok=True)
             except Exception:
                 pass
 
