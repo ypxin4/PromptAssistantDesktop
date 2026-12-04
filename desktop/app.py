@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -76,7 +77,6 @@ def _mime_for_format(fmt: str) -> str:
 
 
 def _flatten_to_rgb(img: Image.Image) -> Image.Image:
-    # 把带透明通道的图合成到白底，避免 convert('RGB') 默认黑底干扰识别
     if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
         rgba = img.convert("RGBA")
         bg = Image.new("RGB", rgba.size, (255, 255, 255))
@@ -89,7 +89,6 @@ def _flatten_to_rgb(img: Image.Image) -> Image.Image:
 
 @dataclass
 class CompressResult:
-    # compress_image 的结构化返回，便于 UI 展示原/新分辨率与处理说明
     mime: str
     base64: str
     pixmap: QPixmap
@@ -108,7 +107,6 @@ def compress_image(
     max_dim: int = 1024,
     align: int = 0,
 ) -> CompressResult:
-    # 压缩/规整图片以控制大模型视觉 token（token 与像素面积成正比）
     path_obj = Path(path)
     orig_bytes = path_obj.read_bytes()
     orig_size = len(orig_bytes)
@@ -145,13 +143,10 @@ def compress_image(
     ratio = max(orig_w, orig_h) / short
     is_long = ratio > 3
 
-    # 1) 普通图且尺寸已在阈值内 -> 原图直传，不重编码
     if not is_long and max(orig_w, orig_h) <= max_dim:
         return _original_payload("原图直传（尺寸在阈值内，保留原始清晰度）")
 
-    # 2) 计算目标尺寸
     if is_long:
-        # 长图按面积缩放，短边不压得太小，长边给更宽上限
         target_area = max_dim * max_dim
         scale = (target_area / max(1, orig_w * orig_h)) ** 0.5
         new_w = round(orig_w * scale)
@@ -169,16 +164,13 @@ def compress_image(
     new_w = max(1, new_w)
     new_h = max(1, new_h)
 
-    # 3) 可选对齐到目标模型的 tile/patch 网格
     if align and align > 1:
         new_w = max(align, (new_w // align) * align)
         new_h = max(align, (new_h // align) * align)
 
-    # 4) 透明通道合成白底后再缩放
     work = _flatten_to_rgb(img)
     resized = work.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-    # 5) 按源格式选择无损/有损编码
     buffer = io.BytesIO()
     if orig_format == "PNG":
         resized.save(buffer, format="PNG", optimize=True)
@@ -264,7 +256,7 @@ class ImageDropArea(QWidget):
         self.image_label.setStyleSheet("border: none; background: transparent; color: #777; font-size: 15px;")
 
     def dragEnterEvent(self, event: QDragEnterEvent):
-        if event.mimeData().hasUrls():
+        if event.mimeData().hasUrls() or event.mimeData().hasHtml() or event.mimeData().hasImage():
             event.acceptProposedAction()
             self.setStyleSheet("QWidget#ImageDropArea { border: 2px dashed #0078d4; background-color: #e5f1fb; }")
         else:
@@ -277,10 +269,53 @@ class ImageDropArea(QWidget):
         urls = event.mimeData().urls()
         if urls:
             path = urls[0].toLocalFile()
-            if path.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif')):
+            if path:
+                # 用 PIL 实际验证文件是否为图片（不限扩展名）
+                try:
+                    with Image.open(path) as _test:
+                        _test.verify()
+                except Exception:
+                    QMessageBox.warning(
+                        self, "提示",
+                        "无法识别该文件为图片，请拖入有效的图片文件"
+                    )
+                    self._set_default_style()
+                    return
                 self.set_image(path)
-            else:
-                QMessageBox.warning(self, "提示", "请拖入图片文件（PNG、JPG、WebP等）")
+                self._set_default_style()
+                return
+
+        # 没有本地路径时，尝试从 HTML 数据中提取图片
+        html = event.mimeData().html()
+        if html:
+            match = re.search(r'<img[^>]+src\s*=\s*["\']([^"\']+)["\']', html, re.IGNORECASE)
+            if match:
+                src = match.group(1)
+                if src.startswith("http://") or src.startswith("https://") or src.startswith("//"):
+                    QMessageBox.information(
+                        self, "提示",
+                        "该图片为在线链接，无法直接读取。\n请先右键「图片另存为」保存到本地，再拖入本软件；或用截图方式获取。"
+                    )
+                    self._set_default_style()
+                    return
+                else:
+                    # 相对路径尝试作为本地路径
+                    self.set_image(src)
+                    self._set_default_style()
+                    return
+
+        # 尝试直接从剪贴板/拖拽数据中取图像
+        if event.mimeData().hasImage():
+            qimg = QImage(event.mimeData().imageData())
+            if not qimg.isNull():
+                tmp_path = Path.home() / ".tmp_drop_image.png"
+                tmp_path.parent.mkdir(parents=True, exist_ok=True)
+                qimg.save(str(tmp_path), "PNG")
+                self.set_image(str(tmp_path))
+                self._set_default_style()
+                return
+
+        QMessageBox.warning(self, "提示", "请拖入有效的图片文件")
         self._set_default_style()
 
     def mousePressEvent(self, event):
@@ -316,12 +351,8 @@ class ImageDropArea(QWidget):
             self.current_pixmap = QPixmap.fromImage(qimg)
             self.setToolTip(path)
             try:
-                try:
-                    with Image.open(path) as _im:
-                        w, h = _im.size
-                except Exception:
-                    w, h = qimg.width(), qimg.height()
-
+                with Image.open(path) as _im:
+                    w, h = _im.size
                 file_size_kb = Path(path).stat().st_size / 1024
                 size_text = f"{file_size_kb/1024:.2f} MB" if file_size_kb > 1024 else f"{file_size_kb:.0f} KB"
                 max_dim = self._current_max_dim()
