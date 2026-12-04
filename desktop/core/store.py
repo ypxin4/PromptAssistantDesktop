@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -50,31 +49,15 @@ def save_config(config: dict[str, Any]) -> None:
     path = app_data_dir() / "config.json"
     _atomic_write_json(path, config)
 
-def resource_path(filename: str) -> Path:
-    desktop_dir = Path(__file__).resolve().parents[1]
-    candidates: list[Path] = []
-    if getattr(sys, "frozen", False):
-        candidates.append(Path(sys._MEIPASS) / "resources" / filename)
-    candidates.extend([
-        desktop_dir / "resources" / filename,
-        desktop_dir.parent / "config" / filename,
-    ])
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    raise FileNotFoundError(f"找不到资源文件 {filename}")
-
-def load_resource_json(filename: str) -> dict[str, Any]:
-    path = resource_path(filename)
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict):
-        raise ValueError(f"资源文件格式错误：{path}")
-    return data
-
 def user_rules_path() -> Path:
     return app_data_dir() / "rules" / "system_prompts.json"
 
 def load_user_rules() -> dict[str, Any]:
+    """读取用户自定义规则。
+
+    不再从任何内置模板（system_prompts_template.json 等）加载默认内容。
+    首次启动时若用户尚未保存规则，返回空字典，由用户在界面中自行添加。
+    """
     path = user_rules_path()
     if path.exists():
         try:
@@ -83,7 +66,7 @@ def load_user_rules() -> dict[str, Any]:
                 return data
         except Exception:
             pass
-    return load_resource_json("system_prompts_template.json")
+    return {}
 
 def save_user_rules(rules: dict[str, Any]) -> None:
     _atomic_write_json(user_rules_path(), rules)
