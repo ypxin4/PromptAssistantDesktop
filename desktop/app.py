@@ -1058,11 +1058,12 @@ class MainWindow(QMainWindow):
         model_row.addWidget(self.model_combo, 1)
         model_row.addWidget(self.refresh_models_btn)
 
-        # ---- 5. 高级参数 ----
-        self.custom_payload_edit = QPlainTextEdit()
-        self.custom_payload_edit.setPlaceholderText('例如：\n{"enable_thinking": true}\n或\n{"thinking": {"type": "enabled"}}')
-        self.custom_payload_edit.setMaximumHeight(100)
-        self.custom_payload_edit.setPlainText(str(self.config.get("custom_payload", "")))
+        # ---- 5. 高级参数（单行）----
+        self.custom_payload_edit = QLineEdit(str(self.config.get("custom_payload", "")))
+        self.custom_payload_edit.setPlaceholderText(
+            '例如：{"enable_thinking": false}  或  {"thinking": {"type": "disabled"}}'
+        )
+        self.custom_payload_edit.setToolTip("合法 JSON，会合并进接口请求体；留空表示不附加")
 
         form.addRow("服务商", self.provider_combo)
         form.addRow("Base URL", self.base_url_combo)
@@ -1114,11 +1115,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(note)
 
         # ---- 7. 备注：只读，点「编辑」才可修改 ----
-        ref_box = QGroupBox("高级参数参考")
-        ref_layout = QVBoxLayout(ref_box)
-
         header_row = QHBoxLayout()
         header_row.setSpacing(8)
+        header_row.setContentsMargins(0, 8, 0, 0)
         notes_title = QLabel("备注")
         notes_title.setStyleSheet("color: #333; font-weight: 600;")
         header_row.addWidget(notes_title)
@@ -1128,18 +1127,15 @@ class MainWindow(QMainWindow):
         self.notes_edit_btn.setToolTip("点击后可修改备注内容")
         self.notes_edit_btn.clicked.connect(self._toggle_notes_edit)
         header_row.addWidget(self.notes_edit_btn)
-        ref_layout.addLayout(header_row)
+        layout.addLayout(header_row)
 
         self.payload_ref_edit = QPlainTextEdit()
         self.payload_ref_edit.setReadOnly(True)
         self.payload_ref_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        self.payload_ref_edit.setFixedHeight(260)
+        self.payload_ref_edit.setMinimumHeight(240)
         notes = self.config.get("payload_notes")
         self.payload_ref_edit.setPlainText(PAYLOAD_REFERENCE if notes is None else str(notes))
-        ref_layout.addWidget(self.payload_ref_edit)
-
-        layout.addWidget(ref_box)
-        layout.addStretch()
+        layout.addWidget(self.payload_ref_edit, 1)
 
         # 放在最后连接，避免构建过程中触发槽函数
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
@@ -1271,7 +1267,7 @@ class MainWindow(QMainWindow):
             self.web_drop_dir_edit.setText(directory)
 
     def _save_settings(self):
-        custom_payload = self.custom_payload_edit.toPlainText().strip()
+        custom_payload = self.custom_payload_edit.text().strip()
         if custom_payload:
             try:
                 json.loads(custom_payload)
