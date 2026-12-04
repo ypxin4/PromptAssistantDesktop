@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-import atexit
 import base64
-import glob
 import io
 import json
 import re
 import sys
-import tempfile
+import subprocess
 import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -32,17 +31,37 @@ from core.store import (
     load_user_rules, save_config, save_user_rules, set_api_key
 )
 
-_TMP_IMG_DIR = Path(tempfile.gettempdir()) / "PromptAssistantDrops"
-_TMP_IMG_DIR.mkdir(parents=True, exist_ok=True)
+# 默认路径：用户家目录下的 Pictures/PromptAssistantWebDrops
+DEFAULT_WEB_DROP_DIR = Path.home() / "Pictures" / "PromptAssistantWebDrops"
 
-def _cleanup_temp_images():
-    try:
-        for f in _TMP_IMG_DIR.glob("drop_img_*.png"):
-            f.unlink(missing_ok=True)
-    except Exception:
-        pass
 
-atexit.register(_cleanup_temp_images)
+def get_web_drop_dir() -> Path:
+    """从配置读取自定义路径，不存在则返回默认路径"""
+    config = load_config()
+    custom_dir = config.get("web_drop_dir", "")
+    if custom_dir:
+        p = Path(custom_dir)
+        if p.is_absolute():
+            return p
+    return DEFAULT_WEB_DROP_DIR
+
+
+def set_web_drop_dir(path: Path):
+    """保存自定义路径到配置"""
+    config = load_config()
+    config["web_drop_dir"] = str(path)
+    save_config(config)
+
+
+def open_directory(path: Path):
+    """跨平台打开文件夹"""
+    path.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        subprocess.run(["open", str(path)])
+    elif sys.platform == "win32":
+        subprocess.run(["explorer", str(path)])
+    else:
+        subprocess.run(["xdg-open", str(path)])
 
 
 MODERN_QSS = """
@@ -63,6 +82,8 @@ QPushButton#primaryBtn:hover { background-color: #005a9e; }
 QPushButton#primaryBtn:disabled { background-color: #99c5ec; }
 QPushButton#dangerBtn { background-color: #dc3545; color: white; border: none; font-weight: bold; }
 QPushButton#dangerBtn:hover { background-color: #c82333; }
+QPushButton#actionBtn { background-color: #e6f4ea; color: #1e8e3e; border-color: #1e8e3e; font-weight: 500; }
+QPushButton#actionBtn:hover { background-color: #d4edda; }
 """
 
 
@@ -286,7 +307,10 @@ class ImageDropArea(QWidget):
         if self.mimeData.hasImage():
             qimg = QImage(self.mimeData.imageData())
             if not qimg.isNull():
-                tmp_path = _TMP_IMG_DIR / f"drop_img_{int(time.time())}.png"
+                drop_dir = get_web_drop_dir()
+                drop_dir.mkdir(parents=True, exist_ok=True)
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                tmp_path = drop_dir / f"web_drop_{timestamp}.png"
                 qimg.save(str(tmp_path), "PNG")
                 self.set_image(str(tmp_path))
                 return True
@@ -304,7 +328,6 @@ class ImageDropArea(QWidget):
                 self.set_image(path)
                 return True
 
-            # 远程 URL：尝试下载
             http_url = url.toString()
             if http_url.startswith("http://") or http_url.startswith("https://"):
                 try:
@@ -314,9 +337,11 @@ class ImageDropArea(QWidget):
                     )
                     with urllib.request.urlopen(req, timeout=10) as resp:
                         data = resp.read()
-                    tmp_path = _TMP_IMG_DIR / f"drop_img_{int(time.time())}.png"
+                    drop_dir = get_web_drop_dir()
+                    drop_dir.mkdir(parents=True, exist_ok=True)
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    tmp_path = drop_dir / f"web_drop_{timestamp}.png"
                     tmp_path.write_bytes(data)
-                    # 验证是否为有效图片
                     try:
                         with Image.open(tmp_path) as _test:
                             _test.verify()
@@ -334,7 +359,6 @@ class ImageDropArea(QWidget):
             match = re.search(r'<img[^>]+src\s*=\s*["\']([^"\']+)["\']', html, re.IGNORECASE)
             if match:
                 src = match.group(1)
-                # 尝试作为相对路径加载
                 if not src.startswith("http://") and not src.startswith("https://") and not src.startswith("//"):
                     try:
                         with Image.open(src) as _test:
@@ -344,7 +368,6 @@ class ImageDropArea(QWidget):
                     except Exception:
                         pass
 
-                # 尝试下载在线图片
                 full_url = src
                 if full_url.startswith("//"):
                     full_url = "https:" + full_url
@@ -356,7 +379,10 @@ class ImageDropArea(QWidget):
                         )
                         with urllib.request.urlopen(req, timeout=10) as resp:
                             data = resp.read()
-                        tmp_path = _TMP_IMG_DIR / f"drop_img_{int(time.time())}.png"
+                        drop_dir = get_web_drop_dir()
+                        drop_dir.mkdir(parents=True, exist_ok=True)
+                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        tmp_path = drop_dir / f"web_drop_{timestamp}.png"
                         tmp_path.write_bytes(data)
                         try:
                             with Image.open(tmp_path) as _test:
@@ -372,22 +398,18 @@ class ImageDropArea(QWidget):
     def dropEvent(self, event: QDropEvent):
         self.mimeData = event.mimeData()
 
-        # 优先级 1：直接取拖拽图像数据（大多数浏览器支持）
         if self._try_from_image_data():
             self._set_default_style()
             return
 
-        # 优先级 2：本地文件路径 或 远程 URL 自动下载
         if self._try_from_urls():
             self._set_default_style()
             return
 
-        # 优先级 3：从 HTML 中提取图片
         if self._try_from_html():
             self._set_default_style()
             return
 
-        # 最后：尝试将文本内容当作 URL 下载
         text = self.mimeData.text().strip()
         if text.startswith("http://") or text.startswith("https://"):
             try:
@@ -397,7 +419,10 @@ class ImageDropArea(QWidget):
                 )
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     data = resp.read()
-                tmp_path = _TMP_IMG_DIR / f"drop_img_{int(time.time())}.png"
+                drop_dir = get_web_drop_dir()
+                drop_dir.mkdir(parents=True, exist_ok=True)
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                tmp_path = drop_dir / f"web_drop_{timestamp}.png"
                 tmp_path.write_bytes(data)
                 try:
                     with Image.open(tmp_path) as _test:
@@ -410,7 +435,7 @@ class ImageDropArea(QWidget):
             except Exception:
                 pass
 
-        QMessageBox.warning(self, "提示", "无法识别该拖拽内容为图片，请尝试其他方式（右键另存为后拖入 / 截图后粘贴）")
+        QMessageBox.warning(self, "提示", "无法识别该拖拽内容为图片，请尝试其他方式")
         self._set_default_style()
 
     def mousePressEvent(self, event):
@@ -439,6 +464,14 @@ class ImageDropArea(QWidget):
             return parent._compress_max_dim()
         return 1024
 
+    def _current_drop_dir_name(self) -> str:
+        parent = self.parent()
+        while parent and not hasattr(parent, "_drop_dir_name"):
+            parent = parent.parent()
+        if parent:
+            return parent._drop_dir_name()
+        return "PromptAssistantWebDrops"
+
     def set_image(self, path: str):
         self.image_path = path
         qimg = QImage(path)
@@ -451,8 +484,13 @@ class ImageDropArea(QWidget):
                 file_size_kb = Path(path).stat().st_size / 1024
                 size_text = f"{file_size_kb/1024:.2f} MB" if file_size_kb > 1024 else f"{file_size_kb:.0f} KB"
                 max_dim = self._current_max_dim()
+                saved_info = ""
+                p = Path(path)
+                dir_name = self._current_drop_dir_name()
+                if p.parent.name == dir_name or p.parent == get_web_drop_dir():
+                    saved_info = f"｜已保存到：{dir_name}/"
                 self.info_label.setText(
-                    f"原图分辨率：{w} x {h} px　｜　原图大小：{size_text}\n"
+                    f"原图分辨率：{w} x {h} px　｜　原图大小：{size_text}{saved_info}\n"
                     f"点击运行后自动处理（最长边超过 {max_dim}px 时缩放，PNG 保留无损）"
                 )
             except Exception:
@@ -478,7 +516,8 @@ class ImageDropArea(QWidget):
         self.current_pixmap = None
         self.image_label.clear()
         self.image_label.setText("将图片拖拽至此\n或点击下方【浏览】按钮")
-        self.info_label.setText("支持：本地图片 / 网页图片直接拖拽 / 截图粘贴\n超长边自动缩放；PNG 保无损、透明转白底、长图按面积缩放")
+        dir_name = self._current_drop_dir_name()
+        self.info_label.setText(f"支持：本地图片 / 网页图片直接拖拽\n网页图片自动保存到 {dir_name}/")
 
     def resizeEvent(self, event):
         self._update_pixmap()
@@ -547,6 +586,11 @@ class TaskPage(QWidget):
             self.browse_button.clicked.connect(self._choose_image)
             button_row.addWidget(self.browse_button)
 
+            self.open_web_drops_button = QPushButton("📁 打开网页图片目录")
+            self.open_web_drops_button.setObjectName("actionBtn")
+            self.open_web_drops_button.clicked.connect(self._open_web_drops)
+            button_row.addWidget(self.open_web_drops_button)
+
         self.generate_button = QPushButton(self.original_btn_text)
         self.generate_button.setObjectName("primaryBtn")
         self.generate_button.setMinimumHeight(40)
@@ -583,6 +627,13 @@ class TaskPage(QWidget):
         filename, _ = QFileDialog.getOpenFileName(self, "选择参考图片", "", "图片 (*.png *.jpg *.jpeg *.webp *.gif);;所有文件 (*.*)")
         if filename:
             self.image_drop.set_image(filename)
+
+    def _open_web_drops(self):
+        try:
+            drop_dir = get_web_drop_dir()
+            open_directory(drop_dir)
+        except Exception as e:
+            QMessageBox.warning(self, "打开失败", f"无法打开目录：{e}\n\n路径为：{get_web_drop_dir()}")
 
     def _save_result(self):
         content = self.output_edit.toPlainText().strip()
@@ -622,6 +673,9 @@ class MainWindow(QMainWindow):
             return v if v >= 0 else 0
         except Exception:
             return 0
+
+    def _drop_dir_name(self) -> str:
+        return get_web_drop_dir().name
 
     def _build_ui(self):
         central = QWidget()
@@ -864,6 +918,14 @@ class MainWindow(QMainWindow):
         self.align_edit = QLineEdit(str(self.config.get("compress_align", 0)))
         self.align_edit.setPlaceholderText("0=不对齐；Qwen 系可填 32，OpenAI tile 可填 512")
 
+        # 网页图片保存路径
+        self.web_drop_dir_edit = QLineEdit(str(get_web_drop_dir()))
+        self.web_drop_dir_browse_btn = QPushButton("浏览...")
+        self.web_drop_dir_browse_btn.clicked.connect(self._browse_web_drop_dir)
+        web_drop_dir_row = QHBoxLayout()
+        web_drop_dir_row.addWidget(self.web_drop_dir_edit, 1)
+        web_drop_dir_row.addWidget(self.web_drop_dir_browse_btn)
+
         form.addRow("服务商", self.provider_combo)
         form.addRow("Base URL", self.base_url_edit)
         form.addRow("模型名称", self.model_edit)
@@ -871,6 +933,7 @@ class MainWindow(QMainWindow):
         form.addRow("图片最长边(px)", self.max_dim_edit)
         form.addRow("边长对齐(px, 0=关)", self.align_edit)
         form.addRow("高级参数(JSON)", self.custom_payload_edit)
+        form.addRow("网页图片保存路径", web_drop_dir_row)
         layout.addLayout(form)
 
         save_button = QPushButton("保存设置")
@@ -904,6 +967,13 @@ class MainWindow(QMainWindow):
 
         layout.addStretch()
         return page
+
+    def _browse_web_drop_dir(self):
+        current = self.web_drop_dir_edit.text().strip()
+        start_dir = current if current and Path(current).is_absolute() else str(DEFAULT_WEB_DROP_DIR)
+        directory = QFileDialog.getExistingDirectory(self, "选择网页图片保存路径", start_dir)
+        if directory:
+            self.web_drop_dir_edit.setText(directory)
 
     def _copy_payload_reference(self):
         QGuiApplication.clipboard().setText(PAYLOAD_REFERENCE)
@@ -958,6 +1028,17 @@ class MainWindow(QMainWindow):
             self.config.pop("api_key", None)
         else:
             self.config["api_key"] = new_key
+
+        # 保存自定义保存路径
+        web_drop_dir = self.web_drop_dir_edit.text().strip()
+        if web_drop_dir:
+            try:
+                p = Path(web_drop_dir)
+                p.mkdir(parents=True, exist_ok=True)
+                set_web_drop_dir(p)
+            except Exception as exc:
+                QMessageBox.warning(self, "路径无效", f"无法使用该路径：{exc}")
+                return
 
         try:
             save_config(self.config)
