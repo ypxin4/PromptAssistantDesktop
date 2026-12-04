@@ -1224,6 +1224,9 @@ class MainWindow(QMainWindow):
 
         self.refresh_models_btn.setEnabled(False)
         self.refresh_models_btn.setText("获取中...")
+        # 按钮被禁用后，焦点会按 tab 顺序自动跳到下一个控件（高级参数输入框），
+        # 这里主动把焦点放到模型下拉上，避免用户误以为选中了高级参数。
+        self.model_combo.setFocus()
 
         self._models_worker = FetchModelsWorker(base, self.api_key_edit.text().strip())
         self._models_worker.loaded.connect(self._on_models_loaded)
@@ -1235,6 +1238,7 @@ class MainWindow(QMainWindow):
         self._remember_base_url(self.base_url_combo.currentText())
         if not models:
             QMessageBox.warning(self, "提示", "接口没有返回任何模型，可手动输入。")
+            self.model_combo.setFocus()
             return
         current = self.model_combo.currentText().strip()
         self.model_combo.blockSignals(True)
@@ -1242,8 +1246,13 @@ class MainWindow(QMainWindow):
         for m in models:
             self.model_combo.addItem(m)
         self.model_combo.blockSignals(False)
-        self.model_combo.setCurrentText(current if current else models[0])
-        QMessageBox.information(self, "完成", f"已获取 {len(models)} 个模型，可在下拉里选择。")
+        if current and current in models:
+            self.model_combo.setCurrentText(current)
+        else:
+            self.model_combo.setCurrentIndex(0)
+        # 获取成功后自动展开下拉列表，直接可选。
+        self.model_combo.setFocus()
+        QTimer.singleShot(0, self.model_combo.showPopup)
 
     def _on_models_failed(self, msg: str):
         QMessageBox.warning(
