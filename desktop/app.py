@@ -111,6 +111,80 @@ def save_web_drop_bytes(data: bytes) -> Path | None:
     return path
 
 
+PROVIDER_PRESETS = [
+    ("OpenAI 兼容接口", "openai_compatible"),
+    ("LM Studio (本地)", "lmstudio"),
+]
+
+# 仅用于切换服务商时自动填 Base URL
+PROVIDER_DEFAULT_BASE = {
+    "lmstudio": "http://127.0.0.1:1234/v1",
+}
+
+
+def fetch_model_ids(base_url: str, api_key: str) -> list[str]:
+    """向 OpenAI 兼容的 /models 接口拉模型列表。
+    先试 {base}/models，再试 {base}/v1/models（兼容各种服务商写法）。
+    """
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        raise ValueError("请先填写 Base URL")
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+
+    candidates = [f"{base}/models"]
+    if not re.search(r"/v\d+$", base):
+        candidates.append(f"{base}/v1/models")
+
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    last_err = ""
+    for url in candidates:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+            ids: list[str] = []
+            if isinstance(payload, dict):
+                data = payload.get("data")
+                if isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict):
+                            mid = item.get("id") or item.get("model") or item.get("name")
+                            if mid:
+                                ids.append(str(mid))
+                elif isinstance(payload.get("models"), list):
+                    for item in payload["models"]:
+                        if isinstance(item, dict):
+                            mid = item.get("name") or item.get("model") or item.get("id")
+                            if mid:
+                                ids.append(str(mid))
+            if ids:
+                return sorted(dict.fromkeys(ids))
+            last_err = f"{url} 没返回模型列表"
+        except Exception as exc:
+            last_err = f"{url} → {exc}"
+    raise RuntimeError(last_err or "获取模型列表失败")
+
+
+class FetchModelsWorker(QThread):
+    loaded = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, base_url: str, api_key: str):
+        super().__init__()
+        self.base_url = base_url
+        self.api_key = api_key
+
+    def run(self):
+        try:
+            self.loaded.emit(fetch_model_ids(self.base_url, self.api_key))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 def open_directory(path: Path):
     """跨平台打开文件夹"""
     path.mkdir(parents=True, exist_ok=True)
@@ -690,6 +764,7 @@ class MainWindow(QMainWindow):
         self.worker: GenerateWorker | None = None
         self.active_output: QPlainTextEdit | None = None
         self.generate_buttons: list[QPushButton] = []
+        self._models_worker: FetchModelsWorker | None = None
         self._build_ui()
         self.centralWidget().layout().setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
 
@@ -928,52 +1003,97 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(15, 15, 15, 15)
         form = QFormLayout()
 
+        # ---- 1. 服务商 ----
         self.provider_combo = QComboBox()
-        self.provider_combo.addItem("OpenAI 兼容接口", "openai_compatible")
-        self.provider_combo.addItem("Ollama", "ollama")
-        provider_index = self.provider_combo.findData(self.config.get("provider", "openai_compatible"))
-        if provider_index >= 0:
-            self.provider_combo.setCurrentIndex(provider_index)
+        for label, pid in PROVIDER_PRESETS:
+            self.provider_combo.addItem(label, pid)
+        provider = str(self.config.get("provider", "openai_compatible"))
+        if provider not in {pid for _, pid in PROVIDER_PRESETS}:
+            provider = "openai_compatible"  # 兼容旧配置里的 ollama
+        idx = self.provider_combo.findData(provider)
+        if idx >= 0:
+            self.provider_combo.setCurrentIndex(idx)
+        self._last_provider = provider
 
+        # ---- 2. Base URL ----
         self.base_url_edit = QLineEdit(str(self.config.get("base_url", "")))
-        self.model_edit = QLineEdit(str(self.config.get("model", "")))
+        self.base_url_edit.setPlaceholderText("https://api.deepseek.com  或  http://127.0.0.1:1234/v1")
+
+        # ---- 3. API Key ----
         self.api_key_edit = QLineEdit(self.api_key)
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
 
+        # ---- 4. 模型名称：可编辑下拉 + 刷新 ----
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        saved_model = str(self.config.get("model", ""))
+        if saved_model:
+            self.model_combo.addItem(saved_model)
+            self.model_combo.setCurrentText(saved_model)
+        if self.model_combo.lineEdit():
+            self.model_combo.lineEdit().setPlaceholderText("填写模型名，或点右侧「刷新模型」自动获取")
+
+        self.refresh_models_btn = QPushButton("刷新模型")
+        self.refresh_models_btn.setFixedWidth(96)
+        self.refresh_models_btn.clicked.connect(self._refresh_models)
+
+        model_row = QHBoxLayout()
+        model_row.setSpacing(8)
+        model_row.addWidget(self.model_combo, 1)
+        model_row.addWidget(self.refresh_models_btn)
+
+        # ---- 5. 高级参数 ----
         self.custom_payload_edit = QPlainTextEdit()
         self.custom_payload_edit.setPlaceholderText('例如：\n{"enable_thinking": true}\n或\n{"thinking": {"type": "enabled"}}')
         self.custom_payload_edit.setMaximumHeight(100)
         self.custom_payload_edit.setPlainText(str(self.config.get("custom_payload", "")))
 
-        self.max_dim_edit = QLineEdit(str(self.config.get("compress_max_dim", 1024)))
-        self.max_dim_edit.setPlaceholderText("默认 1024；Claude 可设 1568，Gemini 档位制可设更大")
-        self.align_edit = QLineEdit(str(self.config.get("compress_align", 0)))
-        self.align_edit.setPlaceholderText("0=不对齐；Qwen 系可填 32，OpenAI tile 可填 512")
-
-        # 网页图片保存路径
-        self.web_drop_dir_edit = QLineEdit(str(get_web_drop_dir()))
-        self.web_drop_dir_browse_btn = QPushButton("浏览...")
-        self.web_drop_dir_browse_btn.clicked.connect(self._browse_web_drop_dir)
-        web_drop_dir_row = QHBoxLayout()
-        web_drop_dir_row.addWidget(self.web_drop_dir_edit, 1)
-        web_drop_dir_row.addWidget(self.web_drop_dir_browse_btn)
-
         form.addRow("服务商", self.provider_combo)
         form.addRow("Base URL", self.base_url_edit)
-        form.addRow("模型名称", self.model_edit)
         form.addRow("API Key", self.api_key_edit)
-        form.addRow("图片最长边(px)", self.max_dim_edit)
-        form.addRow("边长对齐(px, 0=关)", self.align_edit)
+        form.addRow("模型名称", model_row)
         form.addRow("高级参数(JSON)", self.custom_payload_edit)
-        form.addRow("网页图片保存路径", web_drop_dir_row)
         layout.addLayout(form)
+
+        # ---- 6. 最后一行：最长边 / 对齐 / 保存路径 ----
+        self.max_dim_edit = QLineEdit(str(self.config.get("compress_max_dim", 1024)))
+        self.max_dim_edit.setFixedWidth(64)
+        self.max_dim_edit.setToolTip("默认 1024；Claude 可设 1568，Gemini 档位制可设更大")
+
+        self.align_edit = QLineEdit(str(self.config.get("compress_align", 0)))
+        self.align_edit.setFixedWidth(64)
+        self.align_edit.setToolTip("0=不对齐；Qwen 系可填 28/32，OpenAI tile 可填 512")
+
+        self.web_drop_dir_edit = QLineEdit(str(get_web_drop_dir()))
+        self.web_drop_dir_edit.setMinimumWidth(200)
+        self.web_drop_dir_browse_btn = QPushButton("浏览...")
+        self.web_drop_dir_browse_btn.setFixedWidth(80)
+        self.web_drop_dir_browse_btn.clicked.connect(self._browse_web_drop_dir)
+
+        def _hint(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setStyleSheet("color: #666;")
+            return lbl
+
+        compact_row = QHBoxLayout()
+        compact_row.setSpacing(6)
+        compact_row.addWidget(_hint("最长边"))
+        compact_row.addWidget(self.max_dim_edit)
+        compact_row.addWidget(_hint("px ｜ 对齐"))
+        compact_row.addWidget(self.align_edit)
+        compact_row.addWidget(_hint("px ｜ 网页图片路径"))
+        compact_row.addWidget(self.web_drop_dir_edit, 1)
+        compact_row.addWidget(self.web_drop_dir_browse_btn)
+        layout.addLayout(compact_row)
 
         save_button = QPushButton("保存设置")
         save_button.setObjectName("primaryBtn")
         save_button.clicked.connect(self._save_settings)
         layout.addWidget(save_button)
 
-        note = QLabel("提示：高级参数请填写合法的 JSON，软件会自动合并到接口请求体中。\n图片压缩：token 与像素面积成正比，最长边越小越省；PNG 源缩放后保留无损 PNG。")
+        note = QLabel("提示：高级参数请填写合法的 JSON，软件会自动合并到接口请求体中。\n"
+                      "图片压缩：token 与像素面积成正比，最长边越小越省；PNG 源缩放后保留无损 PNG。")
         note.setStyleSheet("color: #888; margin-top: 10px;")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -996,9 +1116,72 @@ class MainWindow(QMainWindow):
         ref_layout.addLayout(ref_btn_row)
 
         layout.addWidget(ref_box)
-
         layout.addStretch()
+
+        # 放在最后连接，避免构建过程中触发槽函数
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         return page
+
+    def _on_provider_changed(self):
+        pid = self.provider_combo.currentData()
+        if pid == self._last_provider:
+            return
+        prev_default = PROVIDER_DEFAULT_BASE.get(self._last_provider, "")
+        cur = self.base_url_edit.text().strip()
+        if not cur or cur.rstrip("/") == prev_default.rstrip("/"):
+            new_default = PROVIDER_DEFAULT_BASE.get(pid, "")
+            if new_default:
+                self.base_url_edit.setText(new_default)
+            else:
+                self.base_url_edit.clear()
+        self._last_provider = pid
+        self.api_key_edit.setPlaceholderText(
+            "LM Studio 本地接口可留空" if pid == "lmstudio" else ""
+        )
+
+    def _refresh_models(self):
+        if self._models_worker and self._models_worker.isRunning():
+            return
+        base = self.base_url_edit.text().strip()
+        if not base:
+            QMessageBox.warning(self, "提示", "请先填写 Base URL。")
+            return
+
+        self.refresh_models_btn.setEnabled(False)
+        self.refresh_models_btn.setText("获取中...")
+
+        self._models_worker = FetchModelsWorker(base, self.api_key_edit.text().strip())
+        self._models_worker.loaded.connect(self._on_models_loaded)
+        self._models_worker.failed.connect(self._on_models_failed)
+        self._models_worker.finished.connect(self._on_models_worker_done)
+        self._models_worker.start()
+
+    def _on_models_loaded(self, models: list):
+        if not models:
+            QMessageBox.warning(self, "提示", "接口没有返回任何模型，可手动输入。")
+            return
+        current = self.model_combo.currentText().strip()
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        for m in models:
+            self.model_combo.addItem(m)
+        self.model_combo.blockSignals(False)
+        self.model_combo.setCurrentText(current if current else models[0])
+        QMessageBox.information(self, "完成", f"已获取 {len(models)} 个模型，可在下拉里选择。")
+
+    def _on_models_failed(self, msg: str):
+        QMessageBox.warning(
+            self, "获取失败",
+            f"无法获取模型列表：\n{msg}\n\n"
+            "可手动输入模型名称；线上服务商记得先填好 API Key。"
+        )
+
+    def _on_models_worker_done(self):
+        self.refresh_models_btn.setEnabled(True)
+        self.refresh_models_btn.setText("刷新模型")
+        if self._models_worker:
+            self._models_worker.deleteLater()
+            self._models_worker = None
 
     def _browse_web_drop_dir(self):
         current = self.web_drop_dir_edit.text().strip()
@@ -1045,10 +1228,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "格式错误", "边长对齐需为不小于 0 的整数（0 表示不对齐）。")
             return
 
+        model_name = self.model_combo.currentText().strip()
+        if not model_name:
+            QMessageBox.warning(self, "提示", "请填写或选择模型名称。")
+            return
+
         self.config.update({
             "provider": self.provider_combo.currentData(),
             "base_url": self.base_url_edit.text().strip(),
-            "model": self.model_edit.text().strip(),
+            "model": model_name,
             "custom_payload": custom_payload,
             "compress_max_dim": max_dim,
             "compress_align": align,
