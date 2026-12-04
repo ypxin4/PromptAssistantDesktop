@@ -121,6 +121,8 @@ PROVIDER_DEFAULT_BASE = {
     "lmstudio": "http://127.0.0.1:1234/v1",
 }
 
+MAX_BASE_URL_HISTORY = 10
+
 
 def fetch_model_ids(base_url: str, api_key: str) -> list[str]:
     """向 OpenAI 兼容的 /models 接口拉模型列表。
@@ -1015,9 +1017,21 @@ class MainWindow(QMainWindow):
             self.provider_combo.setCurrentIndex(idx)
         self._last_provider = provider
 
-        # ---- 2. Base URL ----
-        self.base_url_edit = QLineEdit(str(self.config.get("base_url", "")))
-        self.base_url_edit.setPlaceholderText("https://api.deepseek.com  或  http://127.0.0.1:1234/v1")
+        # ---- 2. Base URL（可编辑下拉，带历史记录）----
+        self.base_url_combo = QComboBox()
+        self.base_url_combo.setEditable(True)
+        self.base_url_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.base_url_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.base_url_combo.setToolTip(f"下拉可选最近用过的 Base URL（最多 {MAX_BASE_URL_HISTORY} 条）")
+        for h in self._base_url_history():
+            self.base_url_combo.addItem(h)
+        current_base = str(self.config.get("base_url", ""))
+        if current_base:
+            self.base_url_combo.setCurrentText(current_base)
+        elif self.base_url_combo.count() > 0:
+            self.base_url_combo.setCurrentText(self.base_url_combo.itemText(0))
+        if self.base_url_combo.lineEdit():
+            self.base_url_combo.lineEdit().setPlaceholderText("https://api.deepseek.com  或  http://127.0.0.1:1234/v1")
 
         # ---- 3. API Key ----
         self.api_key_edit = QLineEdit(self.api_key)
@@ -1050,7 +1064,7 @@ class MainWindow(QMainWindow):
         self.custom_payload_edit.setPlainText(str(self.config.get("custom_payload", "")))
 
         form.addRow("服务商", self.provider_combo)
-        form.addRow("Base URL", self.base_url_edit)
+        form.addRow("Base URL", self.base_url_combo)
         form.addRow("API Key", self.api_key_edit)
         form.addRow("模型名称", model_row)
         form.addRow("高级参数(JSON)", self.custom_payload_edit)
@@ -1098,20 +1112,26 @@ class MainWindow(QMainWindow):
         note.setWordWrap(True)
         layout.addWidget(note)
 
-        ref_box = QGroupBox("高级参数参考（可直接复制）")
+        # ---- 7. 高级参数参考（可编辑，可写自己的备注，随设置一起保存）----
+        ref_box = QGroupBox("高级参数参考 / 我的备注（可编辑）")
         ref_layout = QVBoxLayout(ref_box)
 
         self.payload_ref_edit = QPlainTextEdit()
-        self.payload_ref_edit.setReadOnly(True)
-        self.payload_ref_edit.setPlainText(PAYLOAD_REFERENCE)
+        self.payload_ref_edit.setReadOnly(False)
         self.payload_ref_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.payload_ref_edit.setFixedHeight(260)
+        notes = self.config.get("payload_notes")
+        self.payload_ref_edit.setPlainText(PAYLOAD_REFERENCE if notes is None else str(notes))
+        self.payload_ref_edit.setPlaceholderText("可以在这里随手记一些模型参数、服务商备注、常用请求体……")
         ref_layout.addWidget(self.payload_ref_edit)
 
         ref_btn_row = QHBoxLayout()
         ref_btn_row.addStretch()
-        self.copy_ref_button = QPushButton("复制全部示例")
+        self.restore_ref_button = QPushButton("恢复默认示例")
+        self.restore_ref_button.clicked.connect(self._restore_payload_reference)
+        self.copy_ref_button = QPushButton("复制全部内容")
         self.copy_ref_button.clicked.connect(self._copy_payload_reference)
+        ref_btn_row.addWidget(self.restore_ref_button)
         ref_btn_row.addWidget(self.copy_ref_button)
         ref_layout.addLayout(ref_btn_row)
 
@@ -1122,27 +1142,55 @@ class MainWindow(QMainWindow):
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         return page
 
+    # ---------- Base URL 历史记录 ----------
+
+    def _base_url_history(self) -> list[str]:
+        raw = self.config.get("base_url_history", [])
+        if not isinstance(raw, list):
+            return []
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    def _remember_base_url(self, url: str):
+        url = (url or "").strip().rstrip("/")
+        if not url:
+            return
+        history = [url] + [h for h in self._base_url_history() if h.rstrip("/") != url]
+        self.config["base_url_history"] = history[:MAX_BASE_URL_HISTORY]
+        self._rebuild_base_url_items()
+
+    def _rebuild_base_url_items(self):
+        combo = getattr(self, "base_url_combo", None)
+        if combo is None:
+            return
+        current = combo.currentText()
+        history = self._base_url_history()
+        combo.blockSignals(True)
+        combo.clear()
+        for h in history:
+            combo.addItem(h)
+        combo.setCurrentText(current if current else (history[0] if history else ""))
+        combo.blockSignals(False)
+
     def _on_provider_changed(self):
         pid = self.provider_combo.currentData()
         if pid == self._last_provider:
             return
         prev_default = PROVIDER_DEFAULT_BASE.get(self._last_provider, "")
-        cur = self.base_url_edit.text().strip()
+        cur = self.base_url_combo.currentText().strip()
         if not cur or cur.rstrip("/") == prev_default.rstrip("/"):
             new_default = PROVIDER_DEFAULT_BASE.get(pid, "")
-            if new_default:
-                self.base_url_edit.setText(new_default)
-            else:
-                self.base_url_edit.clear()
+            self.base_url_combo.setCurrentText(new_default)
         self._last_provider = pid
         self.api_key_edit.setPlaceholderText(
             "LM Studio 本地接口可留空" if pid == "lmstudio" else ""
         )
 
+    # ---------- 模型列表 ----------
+
     def _refresh_models(self):
         if self._models_worker and self._models_worker.isRunning():
             return
-        base = self.base_url_edit.text().strip()
+        base = self.base_url_combo.currentText().strip()
         if not base:
             QMessageBox.warning(self, "提示", "请先填写 Base URL。")
             return
@@ -1157,6 +1205,7 @@ class MainWindow(QMainWindow):
         self._models_worker.start()
 
     def _on_models_loaded(self, models: list):
+        self._remember_base_url(self.base_url_combo.currentText())
         if not models:
             QMessageBox.warning(self, "提示", "接口没有返回任何模型，可手动输入。")
             return
@@ -1191,7 +1240,7 @@ class MainWindow(QMainWindow):
             self.web_drop_dir_edit.setText(directory)
 
     def _copy_payload_reference(self):
-        QGuiApplication.clipboard().setText(PAYLOAD_REFERENCE)
+        QGuiApplication.clipboard().setText(self.payload_ref_edit.toPlainText())
 
         self.copy_ref_button.setText("已复制")
         self.copy_ref_button.setStyleSheet(
@@ -1199,10 +1248,21 @@ class MainWindow(QMainWindow):
         )
 
         def reset_button():
-            self.copy_ref_button.setText("复制全部示例")
+            self.copy_ref_button.setText("复制全部内容")
             self.copy_ref_button.setStyleSheet("")
 
         QTimer.singleShot(1500, reset_button)
+
+    def _restore_payload_reference(self):
+        if self.payload_ref_edit.toPlainText().strip():
+            reply = QMessageBox.question(
+                self, "确认恢复",
+                "会用内置示例覆盖当前内容（你写进去的备注会丢失），继续吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        self.payload_ref_edit.setPlainText(PAYLOAD_REFERENCE)
 
     def _save_settings(self):
         custom_payload = self.custom_payload_edit.toPlainText().strip()
@@ -1228,6 +1288,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "格式错误", "边长对齐需为不小于 0 的整数（0 表示不对齐）。")
             return
 
+        base_url = self.base_url_combo.currentText().strip()
+        if not base_url:
+            QMessageBox.warning(self, "提示", "请填写 Base URL。")
+            return
+
         model_name = self.model_combo.currentText().strip()
         if not model_name:
             QMessageBox.warning(self, "提示", "请填写或选择模型名称。")
@@ -1235,12 +1300,15 @@ class MainWindow(QMainWindow):
 
         self.config.update({
             "provider": self.provider_combo.currentData(),
-            "base_url": self.base_url_edit.text().strip(),
+            "base_url": base_url,
             "model": model_name,
             "custom_payload": custom_payload,
+            "payload_notes": self.payload_ref_edit.toPlainText(),
             "compress_max_dim": max_dim,
             "compress_align": align,
         })
+        self._remember_base_url(base_url)
+
         new_key = self.api_key_edit.text().strip()
         self.api_key = new_key
 
