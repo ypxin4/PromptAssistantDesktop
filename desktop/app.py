@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -74,47 +75,131 @@ def _mime_for_format(fmt: str) -> str:
     return mapping.get((fmt or "").upper(), "image/jpeg")
 
 
-def compress_image(path: str) -> tuple[str, str, QPixmap, float]:
+def _flatten_to_rgb(img: Image.Image) -> Image.Image:
+    # 把带透明通道的图合成到白底，避免 convert('RGB') 默认黑底干扰识别
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+    if img.mode != "RGB":
+        return img.convert("RGB")
+    return img
+
+
+@dataclass
+class CompressResult:
+    # compress_image 的结构化返回，便于 UI 展示原/新分辨率与处理说明
+    mime: str
+    base64: str
+    pixmap: QPixmap
+    size_kb: float
+    orig_size_kb: float
+    orig_w: int
+    orig_h: int
+    new_w: int
+    new_h: int
+    action: str
+    kept_original: bool
+
+
+def compress_image(
+    path: str,
+    max_dim: int = 1024,
+    align: int = 0,
+) -> CompressResult:
+    # 压缩/规整图片以控制大模型视觉 token（token 与像素面积成正比）
     path_obj = Path(path)
     orig_bytes = path_obj.read_bytes()
     orig_size = len(orig_bytes)
 
     img = Image.open(path)
+    img.load()
     orig_format = (img.format or "").upper()
     orig_mime = _mime_for_format(orig_format)
+    orig_w, orig_h = img.size
+    had_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
 
-    def _original_payload() -> tuple[str, str, QPixmap, float]:
-        qimg = QImage.fromData(orig_bytes)
+    def _pack(final_bytes: bytes, mime: str, new_w: int, new_h: int, action: str) -> CompressResult:
+        qimg = QImage.fromData(final_bytes)
         pixmap = QPixmap.fromImage(qimg)
-        b64 = base64.b64encode(orig_bytes).decode("ascii")
-        return orig_mime, b64, pixmap, orig_size / 1024
+        b64 = base64.b64encode(final_bytes).decode("ascii")
+        return CompressResult(
+            mime=mime,
+            base64=b64,
+            pixmap=pixmap,
+            size_kb=len(final_bytes) / 1024,
+            orig_size_kb=orig_size / 1024,
+            orig_w=orig_w,
+            orig_h=orig_h,
+            new_w=new_w,
+            new_h=new_h,
+            action=action,
+            kept_original=(new_w == orig_w and new_h == orig_h),
+        )
 
-    max_dim = 1024
+    def _original_payload(action: str = "原图直传") -> CompressResult:
+        return _pack(orig_bytes, orig_mime, orig_w, orig_h, action)
 
-    # 最长边不超过 1024 的图直接用原图（保留原始清晰度，不重编码）
-    if max(img.size) <= max_dim:
-        return _original_payload()
+    short = max(1, min(orig_w, orig_h))
+    ratio = max(orig_w, orig_h) / short
+    is_long = ratio > 3
 
-    if img.mode != "RGB":
-        img = img.convert("RGB")
+    # 1) 普通图且尺寸已在阈值内 -> 原图直传，不重编码
+    if not is_long and max(orig_w, orig_h) <= max_dim:
+        return _original_payload("原图直传（尺寸在阈值内，保留原始清晰度）")
 
-    # 只缩边长，不限制文件大小；质量拉高，越清晰越好
-    img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    # 2) 计算目标尺寸
+    if is_long:
+        # 长图按面积缩放，短边不压得太小，长边给更宽上限
+        target_area = max_dim * max_dim
+        scale = (target_area / max(1, orig_w * orig_h)) ** 0.5
+        new_w = round(orig_w * scale)
+        new_h = round(orig_h * scale)
+        long_cap = max_dim * 3
+        if max(new_w, new_h) > long_cap:
+            s2 = long_cap / max(new_w, new_h)
+            new_w = round(new_w * s2)
+            new_h = round(new_h * s2)
+    else:
+        scale = max_dim / max(orig_w, orig_h)
+        new_w = round(orig_w * scale)
+        new_h = round(orig_h * scale)
 
+    new_w = max(1, new_w)
+    new_h = max(1, new_h)
+
+    # 3) 可选对齐到目标模型的 tile/patch 网格
+    if align and align > 1:
+        new_w = max(align, (new_w // align) * align)
+        new_h = max(align, (new_h // align) * align)
+
+    # 4) 透明通道合成白底后再缩放
+    work = _flatten_to_rgb(img)
+    resized = work.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    # 5) 按源格式选择无损/有损编码
     buffer = io.BytesIO()
-    img.save(buffer, format="JPEG", quality=95, optimize=True, subsampling=0)
+    if orig_format == "PNG":
+        resized.save(buffer, format="PNG", optimize=True)
+        out_mime = "image/png"
+        out_fmt = "PNG(无损)"
+    else:
+        resized.save(buffer, format="JPEG", quality=95, optimize=True, subsampling=0)
+        out_mime = "image/jpeg"
+        out_fmt = "JPEG(q95)"
     final_bytes = buffer.getvalue()
 
-    # 重编码后反而更大（如原图是高压缩 JPG），回退原图
-    if len(final_bytes) >= orig_size:
-        return _original_payload()
+    parts = []
+    parts.append("超长图按面积缩放" if is_long else "等比缩放")
+    if had_alpha:
+        parts.append("透明转白底")
+    if align and align > 1:
+        parts.append(f"{align}对齐")
+    parts.append(out_fmt)
+    action = "，".join(parts)
 
-    final_size_kb = len(final_bytes) / 1024
-    qimg = QImage.fromData(final_bytes)
-    pixmap = QPixmap.fromImage(qimg)
-    base64_str = base64.b64encode(final_bytes).decode("ascii")
-
-    return "image/jpeg", base64_str, pixmap, final_size_kb
+    return _pack(final_bytes, out_mime, new_w, new_h, action)
 
 
 class BoundedTextEdit(QPlainTextEdit):
@@ -166,7 +251,7 @@ class ImageDropArea(QWidget):
         self.info_label.setAlignment(Qt.AlignCenter)
         self.info_label.setWordWrap(True)
         self.info_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self.info_label.setFixedHeight(50)
+        self.info_label.setFixedHeight(64)
 
         layout.addWidget(self.image_label, 1)
         layout.addWidget(self.info_label, 0)
@@ -216,40 +301,58 @@ class ImageDropArea(QWidget):
             else:
                 QTimer.singleShot(50, self._update_pixmap)
 
+    def _current_max_dim(self) -> int:
+        parent = self.parent()
+        while parent and not hasattr(parent, "_compress_max_dim"):
+            parent = parent.parent()
+        if parent:
+            return parent._compress_max_dim()
+        return 1024
+
     def set_image(self, path: str):
         self.image_path = path
         qimg = QImage(path)
         if not qimg.isNull():
             self.current_pixmap = QPixmap.fromImage(qimg)
-
             self.setToolTip(path)
             try:
+                try:
+                    with Image.open(path) as _im:
+                        w, h = _im.size
+                except Exception:
+                    w, h = qimg.width(), qimg.height()
+
                 file_size_kb = Path(path).stat().st_size / 1024
                 size_text = f"{file_size_kb/1024:.2f} MB" if file_size_kb > 1024 else f"{file_size_kb:.0f} KB"
-                self.info_label.setText(f"原图大小：{size_text}\n点击运行后自动处理（最长边限制 1024px）")
-            except:
+                max_dim = self._current_max_dim()
+                self.info_label.setText(
+                    f"原图分辨率：{w} x {h} px　｜　原图大小：{size_text}\n"
+                    f"点击运行后自动处理（最长边超过 {max_dim}px 时缩放，PNG 保留无损）"
+                )
+            except Exception:
                 pass
-
-            # 先设置文本撑开布局，延迟更新图片防止瞬间跳动
             QTimer.singleShot(10, self._update_pixmap)
         else:
             self.image_label.setText("图片加载失败")
 
-    def show_compressed_image(self, compressed_pixmap: QPixmap, size_kb: float):
-        self.current_pixmap = compressed_pixmap
-
-        # 改为两行显示，并先更新文本（大小仅展示，不作为压缩条件）
-        self.info_label.setText(f"✅ 处理完成，发送大小 {size_kb:.1f} KB，正在分析中...\n(发送给 AI 的就是这张图)")
-
-        # 延迟更新图片，避免布局重算导致的跳位
+    def show_compressed_image(self, result: CompressResult):
+        self.current_pixmap = result.pixmap
+        if result.kept_original and result.orig_w == result.new_w and result.orig_h == result.new_h:
+            dim_text = f"{result.new_w} x {result.new_h} px（未缩放）"
+        else:
+            dim_text = f"{result.orig_w} x {result.orig_h} px -> {result.new_w} x {result.new_h} px"
+        self.info_label.setText(
+            f"处理完成：{dim_text}　｜　发送大小 {result.size_kb:.1f} KB\n"
+            f"{result.action}，发送给 AI 的就是这张图"
+        )
         QTimer.singleShot(10, self._update_pixmap)
 
     def clear_image(self):
         self.image_path = ""
         self.current_pixmap = None
         self.image_label.clear()
-        self.image_label.setText("📸\n\n将图片拖拽至此\n或点击下方【浏览】按钮")
-        self.info_label.setText("支持 PNG、JPG、WebP\n超过 1024px 自动缩放至最长边 1024（高画质）")
+        self.image_label.setText("将图片拖拽至此\n或点击下方【浏览】按钮")
+        self.info_label.setText("支持 PNG、JPG、WebP\n超长边自动缩放；PNG 保无损、透明转白底、长图按面积缩放")
 
     def resizeEvent(self, event):
         self._update_pixmap()
@@ -341,7 +444,7 @@ class TaskPage(QWidget):
 
         QGuiApplication.clipboard().setText(content)
 
-        self.copy_button.setText("✅ 已复制")
+        self.copy_button.setText("已复制")
         self.copy_button.setStyleSheet("background-color: #e6f4ea; color: #1e8e3e; border-color: #1e8e3e; font-weight: bold;")
 
         def reset_button():
@@ -380,6 +483,19 @@ class MainWindow(QMainWindow):
         self.generate_buttons: list[QPushButton] = []
         self._build_ui()
         self.centralWidget().layout().setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+
+    def _compress_max_dim(self) -> int:
+        try:
+            return max(64, int(self.config.get("compress_max_dim", 1024)))
+        except Exception:
+            return 1024
+
+    def _compress_align(self) -> int:
+        try:
+            v = int(self.config.get("compress_align", 0))
+            return v if v >= 0 else 0
+        except Exception:
+            return 0
 
     def _build_ui(self):
         central = QWidget()
@@ -422,7 +538,6 @@ class MainWindow(QMainWindow):
             result.append((str(rule.get("name", rule_id)), str(rule_id)))
         return result
 
-    # ================= 规则管理页面 =================
     def _build_rules_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -443,18 +558,18 @@ class MainWindow(QMainWindow):
 
         btn_row = QHBoxLayout()
 
-        add_btn = QPushButton("➕ 新增规则")
+        add_btn = QPushButton("新增规则")
         add_btn.clicked.connect(self._add_rule)
 
-        del_btn = QPushButton("🗑️ 删除当前规则")
+        del_btn = QPushButton("删除当前规则")
         del_btn.setObjectName("dangerBtn")
         del_btn.clicked.connect(self._delete_rule)
 
-        save_btn = QPushButton("💾 保存当前修改")
+        save_btn = QPushButton("保存当前修改")
         save_btn.setObjectName("primaryBtn")
         save_btn.clicked.connect(self._save_current_rule)
 
-        set_default_btn = QPushButton("⭐ 设为默认")
+        set_default_btn = QPushButton("设为默认")
         set_default_btn.clicked.connect(self._set_current_as_default)
 
         btn_row.addWidget(add_btn)
@@ -594,7 +709,6 @@ class MainWindow(QMainWindow):
             if idx >= 0:
                 combo.setCurrentIndex(idx)
         combo.blockSignals(False)
-    # ================================================
 
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
@@ -619,10 +733,17 @@ class MainWindow(QMainWindow):
         self.custom_payload_edit.setMaximumHeight(100)
         self.custom_payload_edit.setPlainText(str(self.config.get("custom_payload", "")))
 
+        self.max_dim_edit = QLineEdit(str(self.config.get("compress_max_dim", 1024)))
+        self.max_dim_edit.setPlaceholderText("默认 1024；Claude 可设 1568，Gemini 档位制可设更大")
+        self.align_edit = QLineEdit(str(self.config.get("compress_align", 0)))
+        self.align_edit.setPlaceholderText("0=不对齐；Qwen 系可填 32，OpenAI tile 可填 512")
+
         form.addRow("服务商", self.provider_combo)
         form.addRow("Base URL", self.base_url_edit)
         form.addRow("模型名称", self.model_edit)
         form.addRow("API Key", self.api_key_edit)
+        form.addRow("图片最长边(px)", self.max_dim_edit)
+        form.addRow("边长对齐(px, 0=关)", self.align_edit)
         form.addRow("高级参数(JSON)", self.custom_payload_edit)
         layout.addLayout(form)
 
@@ -631,12 +752,11 @@ class MainWindow(QMainWindow):
         save_button.clicked.connect(self._save_settings)
         layout.addWidget(save_button)
 
-        note = QLabel("提示：高级参数请填写合法的 JSON，软件会自动合并到接口请求体中。")
+        note = QLabel("提示：高级参数请填写合法的 JSON，软件会自动合并到接口请求体中。\n图片压缩：token 与像素面积成正比，最长边越小越省；PNG 源缩放后保留无损 PNG。")
         note.setStyleSheet("color: #888; margin-top: 10px;")
         note.setWordWrap(True)
         layout.addWidget(note)
 
-        # ============ 高级参数参考（可直接复制） ============
         ref_box = QGroupBox("高级参数参考（可直接复制）")
         ref_layout = QVBoxLayout(ref_box)
 
@@ -655,7 +775,6 @@ class MainWindow(QMainWindow):
         ref_layout.addLayout(ref_btn_row)
 
         layout.addWidget(ref_box)
-        # ===================================================
 
         layout.addStretch()
         return page
@@ -663,7 +782,7 @@ class MainWindow(QMainWindow):
     def _copy_payload_reference(self):
         QGuiApplication.clipboard().setText(PAYLOAD_REFERENCE)
 
-        self.copy_ref_button.setText("✅ 已复制")
+        self.copy_ref_button.setText("已复制")
         self.copy_ref_button.setStyleSheet(
             "background-color: #e6f4ea; color: #1e8e3e; border-color: #1e8e3e; font-weight: bold;"
         )
@@ -683,11 +802,28 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "格式错误", "高级参数必须是合法的 JSON 格式！")
                 return
 
+        try:
+            max_dim = int(self.max_dim_edit.text().strip() or 1024)
+            if max_dim < 64:
+                raise ValueError
+        except ValueError:
+            QMessageBox.warning(self, "格式错误", "图片最长边需为不小于 64 的整数（像素）。")
+            return
+        try:
+            align = int(self.align_edit.text().strip() or 0)
+            if align < 0:
+                raise ValueError
+        except ValueError:
+            QMessageBox.warning(self, "格式错误", "边长对齐需为不小于 0 的整数（0 表示不对齐）。")
+            return
+
         self.config.update({
             "provider": self.provider_combo.currentData(),
             "base_url": self.base_url_edit.text().strip(),
             "model": self.model_edit.text().strip(),
             "custom_payload": custom_payload,
+            "compress_max_dim": max_dim,
+            "compress_align": align,
         })
         new_key = self.api_key_edit.text().strip()
         self.api_key = new_key
@@ -764,11 +900,15 @@ class MainWindow(QMainWindow):
 
             try:
                 for img_path in images:
-                    mime, b64, pixmap, size_kb = compress_image(img_path)
-                    images_data.append((mime, b64))
+                    result = compress_image(
+                        img_path,
+                        max_dim=self._compress_max_dim(),
+                        align=self._compress_align(),
+                    )
+                    images_data.append((result.mime, result.base64))
 
                     if page.mode == "caption":
-                        page.image_drop.show_compressed_image(pixmap, size_kb)
+                        page.image_drop.show_compressed_image(result)
                         QApplication.processEvents()
             except Exception as e:
                 QMessageBox.critical(self, "图片处理失败", str(e))
