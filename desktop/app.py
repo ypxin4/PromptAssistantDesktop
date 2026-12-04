@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import atexit
 import base64
+import glob
 import io
 import json
 import re
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +30,21 @@ from core.store import (
     get_api_key, load_config,
     load_user_rules, save_config, save_user_rules, set_api_key
 )
+
+# 全局临时图片缓存目录
+_TMP_IMG_DIR = Path(tempfile.gettempdir()) / "PromptAssistantDrops"
+_TMP_IMG_DIR.mkdir(parents=True, exist_ok=True)
+
+def _cleanup_temp_images():
+    try:
+        for f in _TMP_IMG_DIR.glob("drop_img_*.png"):
+            f.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+# 注册程序退出时清理
+atexit.register(_cleanup_temp_images)
+
 
 MODERN_QSS = """
 QMainWindow { background-color: #f5f6f8; }
@@ -270,7 +288,6 @@ class ImageDropArea(QWidget):
         if urls:
             path = urls[0].toLocalFile()
             if path:
-                # 用 PIL 实际验证文件是否为图片（不限扩展名）
                 try:
                     with Image.open(path) as _test:
                         _test.verify()
@@ -285,7 +302,6 @@ class ImageDropArea(QWidget):
                 self._set_default_style()
                 return
 
-        # 没有本地路径时，尝试从 HTML 数据中提取图片
         html = event.mimeData().html()
         if html:
             match = re.search(r'<img[^>]+src\s*=\s*["\']([^"\']+)["\']', html, re.IGNORECASE)
@@ -299,17 +315,14 @@ class ImageDropArea(QWidget):
                     self._set_default_style()
                     return
                 else:
-                    # 相对路径尝试作为本地路径
                     self.set_image(src)
                     self._set_default_style()
                     return
 
-        # 尝试直接从剪贴板/拖拽数据中取图像
         if event.mimeData().hasImage():
             qimg = QImage(event.mimeData().imageData())
             if not qimg.isNull():
-                tmp_path = Path.home() / ".tmp_drop_image.png"
-                tmp_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = _TMP_IMG_DIR / f"drop_img_{int(time.time())}.png"
                 qimg.save(str(tmp_path), "PNG")
                 self.set_image(str(tmp_path))
                 self._set_default_style()
@@ -383,7 +396,7 @@ class ImageDropArea(QWidget):
         self.current_pixmap = None
         self.image_label.clear()
         self.image_label.setText("将图片拖拽至此\n或点击下方【浏览】按钮")
-        self.info_label.setText("支持 PNG、JPG、WebP\n超长边自动缩放；PNG 保无损、透明转白底、长图按面积缩放")
+        self.info_label.setText("支持 PNG、JPG、WebP、网页图片\n超长边自动缩放；PNG 保无损、透明转白底、长图按面积缩放")
 
     def resizeEvent(self, event):
         self._update_pixmap()
