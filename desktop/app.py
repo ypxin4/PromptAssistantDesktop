@@ -35,7 +35,6 @@ from core.store import (
 def get_default_web_drop_dir() -> Path:
     """默认路径：系统文档目录下的 PromptAssistantWebDrops"""
     home = Path.home()
-    # 优先使用系统"文档"目录（Windows 中文系统为 C:\Users\xxx\Documents）
     candidates = [
         home / "Documents",
         home / "文档",
@@ -44,7 +43,6 @@ def get_default_web_drop_dir() -> Path:
     for c in candidates:
         if c.exists():
             return c / "PromptAssistantWebDrops"
-    # 兜底：家目录下
     return home / "PromptAssistantWebDrops"
 
 
@@ -498,16 +496,12 @@ class ImageDropArea(QWidget):
                 with Image.open(path) as _im:
                     w, h = _im.size
                 file_size_kb = Path(path).stat().st_size / 1024
-                size_text = f"{file_size_kb/1024:.2f} MB" if file_size_kb > 1024 else f"{file_size_kb:.0f} KB"
+                size_text = f"{file_size_kb/1024:.2f}MB" if file_size_kb > 1024 else f"{file_size_kb:.0f}KB"
                 max_dim = self._current_max_dim()
-                saved_info = ""
-                p = Path(path)
-                dir_name = self._current_drop_dir_name()
-                if p.parent.name == dir_name or p.parent == get_web_drop_dir():
-                    saved_info = f"｜已保存到：{dir_name}/"
+                saved_icon = " ｜ 💾已存"
                 self.info_label.setText(
-                    f"原图分辨率：{w} x {h} px　｜　原图大小：{size_text}{saved_info}\n"
-                    f"点击运行后自动处理（最长边超过 {max_dim}px 时缩放，PNG 保留无损）"
+                    f"原图 {w}x{h}px ｜ {size_text}{saved_icon}\n"
+                    f"点击运行后自动处理（超 {max_dim}px 时缩放，PNG无损）"
                 )
             except Exception:
                 pass
@@ -518,11 +512,11 @@ class ImageDropArea(QWidget):
     def show_compressed_image(self, result: CompressResult):
         self.current_pixmap = result.pixmap
         if result.kept_original and result.orig_w == result.new_w and result.orig_h == result.new_h:
-            dim_text = f"{result.new_w} x {result.new_h} px（未缩放）"
+            dim_text = f"{result.new_w}x{result.new_h}px（未缩放）"
         else:
-            dim_text = f"{result.orig_w} x {result.orig_h} px -> {result.new_w} x {result.new_h} px"
+            dim_text = f"{result.orig_w}x{result.orig_h}px → {result.new_w}x{result.new_h}px"
         self.info_label.setText(
-            f"处理完成：{dim_text}　｜　发送大小 {result.size_kb:.1f} KB\n"
+            f"处理完成：{dim_text} ｜ 发送 {result.size_kb:.1f}KB\n"
             f"{result.action}，发送给 AI 的就是这张图"
         )
         QTimer.singleShot(10, self._update_pixmap)
@@ -532,8 +526,10 @@ class ImageDropArea(QWidget):
         self.current_pixmap = None
         self.image_label.clear()
         self.image_label.setText("将图片拖拽至此\n或点击下方【浏览】按钮")
-        dir_name = self._current_drop_dir_name()
-        self.info_label.setText(f"支持：本地图片 / 网页图片直接拖拽\n网页图片自动保存到 文档/{dir_name}/")
+        self.info_label.setText(
+            "支持：本地图片 / 网页图片直接拖拽\n"
+            "网页图片自动保存到 文档/PromptAssistantWebDrops/"
+        )
 
     def resizeEvent(self, event):
         self._update_pixmap()
@@ -1045,7 +1041,6 @@ class MainWindow(QMainWindow):
         else:
             self.config["api_key"] = new_key
 
-        # 保存自定义保存路径
         web_drop_dir = self.web_drop_dir_edit.text().strip()
         if web_drop_dir:
             try:
