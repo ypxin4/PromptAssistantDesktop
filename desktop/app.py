@@ -22,7 +22,7 @@ from PySide6.QtCore import QSize
 
 from core.model_client import ModelClient, ModelError
 from core.store import (
-    get_api_key, load_config, load_resource_json,
+    get_api_key, load_config,
     load_user_rules, save_config, save_user_rules, set_api_key,
     app_data_dir
 )
