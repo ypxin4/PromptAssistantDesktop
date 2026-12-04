@@ -31,8 +31,24 @@ from core.store import (
     load_user_rules, save_config, save_user_rules, set_api_key
 )
 
-# 默认路径：用户家目录下的 Pictures/PromptAssistantWebDrops
-DEFAULT_WEB_DROP_DIR = Path.home() / "Pictures" / "PromptAssistantWebDrops"
+
+def get_default_web_drop_dir() -> Path:
+    """默认路径：系统文档目录下的 PromptAssistantWebDrops"""
+    home = Path.home()
+    # 优先使用系统"文档"目录（Windows 中文系统为 C:\Users\xxx\Documents）
+    candidates = [
+        home / "Documents",
+        home / "文档",
+        home / "My Documents",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c / "PromptAssistantWebDrops"
+    # 兜底：家目录下
+    return home / "PromptAssistantWebDrops"
+
+
+DEFAULT_WEB_DROP_DIR = get_default_web_drop_dir()
 
 
 def get_web_drop_dir() -> Path:
@@ -517,7 +533,7 @@ class ImageDropArea(QWidget):
         self.image_label.clear()
         self.image_label.setText("将图片拖拽至此\n或点击下方【浏览】按钮")
         dir_name = self._current_drop_dir_name()
-        self.info_label.setText(f"支持：本地图片 / 网页图片直接拖拽\n网页图片自动保存到 {dir_name}/")
+        self.info_label.setText(f"支持：本地图片 / 网页图片直接拖拽\n网页图片自动保存到 文档/{dir_name}/")
 
     def resizeEvent(self, event):
         self._update_pixmap()
