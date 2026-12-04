@@ -89,40 +89,23 @@ def compress_image(path: str) -> tuple[str, str, QPixmap, float]:
         b64 = base64.b64encode(orig_bytes).decode("ascii")
         return orig_mime, b64, pixmap, orig_size / 1024
 
-    # 小图不放大、不再压缩，直接使用原图
-    if max(img.size) <= 512 and orig_size <= 40 * 1024:
+    max_dim = 1024
+
+    # 最长边不超过 1024 的图直接用原图（保留原始清晰度，不重编码）
+    if max(img.size) <= max_dim:
         return _original_payload()
 
     if img.mode != "RGB":
         img = img.convert("RGB")
 
-    max_dim = 512
-    if max(img.size) > max_dim:
-        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    # 只缩边长，不限制文件大小；质量拉高，越清晰越好
+    img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
 
-    target_bytes = 40 * 1024
-    quality = 80
     buffer = io.BytesIO()
-
-    while True:
-        buffer.seek(0)
-        buffer.truncate()
-        img.save(buffer, format="JPEG", quality=quality, optimize=True)
-        if len(buffer.getvalue()) <= target_bytes:
-            break
-        if quality > 20:
-            quality -= 10
-        else:
-            width, height = img.size
-            new_width, new_height = int(width * 0.85), int(height * 0.85)
-            if new_width < 100 or new_height < 100:
-                break
-            img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
-            quality = 70
-
+    img.save(buffer, format="JPEG", quality=95, optimize=True, subsampling=0)
     final_bytes = buffer.getvalue()
 
-    # 压缩后反而更大，回退原图
+    # 重编码后反而更大（如原图是高压缩 JPG），回退原图
     if len(final_bytes) >= orig_size:
         return _original_payload()
 
@@ -243,7 +226,7 @@ class ImageDropArea(QWidget):
             try:
                 file_size_kb = Path(path).stat().st_size / 1024
                 size_text = f"{file_size_kb/1024:.2f} MB" if file_size_kb > 1024 else f"{file_size_kb:.0f} KB"
-                self.info_label.setText(f"原图大小：{size_text}\n点击运行后将进行极速压缩")
+                self.info_label.setText(f"原图大小：{size_text}\n点击运行后自动处理（最长边限制 1024px）")
             except:
                 pass
 
@@ -255,8 +238,8 @@ class ImageDropArea(QWidget):
     def show_compressed_image(self, compressed_pixmap: QPixmap, size_kb: float):
         self.current_pixmap = compressed_pixmap
 
-        # 改为两行显示，并先更新文本
-        self.info_label.setText(f"✅ 已极限压缩至 {size_kb:.1f} KB，正在分析中...\n(发送给 AI 的就是这张图)")
+        # 改为两行显示，并先更新文本（大小仅展示，不作为压缩条件）
+        self.info_label.setText(f"✅ 处理完成，发送大小 {size_kb:.1f} KB，正在分析中...\n(发送给 AI 的就是这张图)")
 
         # 延迟更新图片，避免布局重算导致的跳位
         QTimer.singleShot(10, self._update_pixmap)
@@ -266,7 +249,7 @@ class ImageDropArea(QWidget):
         self.current_pixmap = None
         self.image_label.clear()
         self.image_label.setText("📸\n\n将图片拖拽至此\n或点击下方【浏览】按钮")
-        self.info_label.setText("支持 PNG、JPG、WebP\n点击运行后自动极速压缩 (512px / ~40KB)")
+        self.info_label.setText("支持 PNG、JPG、WebP\n超过 1024px 自动缩放至最长边 1024（高画质）")
 
     def resizeEvent(self, event):
         self._update_pixmap()
@@ -776,7 +759,7 @@ class MainWindow(QMainWindow):
 
         images_data = []
         if images:
-            page.generate_button.setText("正在压缩图片...")
+            page.generate_button.setText("正在处理图片...")
             QApplication.processEvents()
 
             try:
