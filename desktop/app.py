@@ -1112,7 +1112,7 @@ class MainWindow(QMainWindow):
         note.setWordWrap(True)
         layout.addWidget(note)
 
-        # ---- 7. 高级参数参考（可编辑，可写自己的备注，随设置一起保存）----
+        # ---- 7. 我的备注（独立保存，与上方「保存设置」互不影响）----
         ref_box = QGroupBox("高级参数参考 / 我的备注（可编辑）")
         ref_layout = QVBoxLayout(ref_box)
 
@@ -1127,12 +1127,11 @@ class MainWindow(QMainWindow):
 
         ref_btn_row = QHBoxLayout()
         ref_btn_row.addStretch()
-        self.restore_ref_button = QPushButton("恢复默认示例")
-        self.restore_ref_button.clicked.connect(self._restore_payload_reference)
-        self.copy_ref_button = QPushButton("复制全部内容")
-        self.copy_ref_button.clicked.connect(self._copy_payload_reference)
-        ref_btn_row.addWidget(self.restore_ref_button)
-        ref_btn_row.addWidget(self.copy_ref_button)
+        self.save_notes_button = QPushButton("保存编辑")
+        self.save_notes_button.setFixedWidth(100)
+        self.save_notes_button.setToolTip("只保存下面的备注内容，不影响上方设置")
+        self.save_notes_button.clicked.connect(self._save_payload_notes)
+        ref_btn_row.addWidget(self.save_notes_button)
         ref_layout.addLayout(ref_btn_row)
 
         layout.addWidget(ref_box)
@@ -1239,30 +1238,15 @@ class MainWindow(QMainWindow):
         if directory:
             self.web_drop_dir_edit.setText(directory)
 
-    def _copy_payload_reference(self):
-        QGuiApplication.clipboard().setText(self.payload_ref_edit.toPlainText())
-
-        self.copy_ref_button.setText("已复制")
-        self.copy_ref_button.setStyleSheet(
-            "background-color: #e6f4ea; color: #1e8e3e; border-color: #1e8e3e; font-weight: bold;"
-        )
-
-        def reset_button():
-            self.copy_ref_button.setText("复制全部内容")
-            self.copy_ref_button.setStyleSheet("")
-
-        QTimer.singleShot(1500, reset_button)
-
-    def _restore_payload_reference(self):
-        if self.payload_ref_edit.toPlainText().strip():
-            reply = QMessageBox.question(
-                self, "确认恢复",
-                "会用内置示例覆盖当前内容（你写进去的备注会丢失），继续吗？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-        self.payload_ref_edit.setPlainText(PAYLOAD_REFERENCE)
+    def _save_payload_notes(self):
+        """只保存备注框内容，不动其他设置。"""
+        try:
+            self.config["payload_notes"] = self.payload_ref_edit.toPlainText()
+            save_config(self.config)
+            self.save_notes_button.setText("已保存")
+            QTimer.singleShot(1200, lambda: self.save_notes_button.setText("保存编辑"))
+        except Exception as exc:
+            QMessageBox.critical(self, "保存失败", str(exc))
 
     def _save_settings(self):
         custom_payload = self.custom_payload_edit.toPlainText().strip()
@@ -1303,7 +1287,6 @@ class MainWindow(QMainWindow):
             "base_url": base_url,
             "model": model_name,
             "custom_payload": custom_payload,
-            "payload_notes": self.payload_ref_edit.toPlainText(),
             "compress_max_dim": max_dim,
             "compress_align": align,
         })
