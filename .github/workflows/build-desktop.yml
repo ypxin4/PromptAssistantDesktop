@@ -24,12 +24,6 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r desktop/requirements.txt
 
-      - name: Prepare resources
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force desktop/resources
-          Copy-Item config/*.json desktop/resources/
-
       - name: Build executable
         working-directory: desktop
         run: |
@@ -39,7 +33,6 @@ jobs:
             --windowed `
             --onefile `
             --name PromptAssistantDesktop `
-            --add-data "resources;resources" `
             --collect-all keyring `
             app.py
 
