@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import time
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,6 @@ from core.store import (
     load_user_rules, save_config, save_user_rules, set_api_key
 )
 
-# 全局临时图片缓存目录
 _TMP_IMG_DIR = Path(tempfile.gettempdir()) / "PromptAssistantDrops"
 _TMP_IMG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -42,7 +42,6 @@ def _cleanup_temp_images():
     except Exception:
         pass
 
-# 注册程序退出时清理
 atexit.register(_cleanup_temp_images)
 
 
@@ -274,7 +273,7 @@ class ImageDropArea(QWidget):
         self.image_label.setStyleSheet("border: none; background: transparent; color: #777; font-size: 15px;")
 
     def dragEnterEvent(self, event: QDragEnterEvent):
-        if event.mimeData().hasUrls() or event.mimeData().hasHtml() or event.mimeData().hasImage():
+        if event.mimeData().hasUrls() or event.mimeData().hasHtml() or event.mimeData().hasImage() or event.mimeData().hasText():
             event.acceptProposedAction()
             self.setStyleSheet("QWidget#ImageDropArea { border: 2px dashed #0078d4; background-color: #e5f1fb; }")
         else:
@@ -283,52 +282,135 @@ class ImageDropArea(QWidget):
     def dragLeaveEvent(self, event):
         self._set_default_style()
 
-    def dropEvent(self, event: QDropEvent):
-        urls = event.mimeData().urls()
-        if urls:
-            path = urls[0].toLocalFile()
+    def _try_from_image_data(self) -> bool:
+        if self.mimeData.hasImage():
+            qimg = QImage(self.mimeData.imageData())
+            if not qimg.isNull():
+                tmp_path = _TMP_IMG_DIR / f"drop_img_{int(time.time())}.png"
+                qimg.save(str(tmp_path), "PNG")
+                self.set_image(str(tmp_path))
+                return True
+        return False
+
+    def _try_from_urls(self) -> bool:
+        for url in self.mimeData.urls():
+            path = url.toLocalFile()
             if path:
                 try:
                     with Image.open(path) as _test:
                         _test.verify()
                 except Exception:
-                    QMessageBox.warning(
-                        self, "提示",
-                        "无法识别该文件为图片，请拖入有效的图片文件"
-                    )
-                    self._set_default_style()
-                    return
+                    continue
                 self.set_image(path)
-                self._set_default_style()
-                return
+                return True
 
-        html = event.mimeData().html()
+            # 远程 URL：尝试下载
+            http_url = url.toString()
+            if http_url.startswith("http://") or http_url.startswith("https://"):
+                try:
+                    req = urllib.request.Request(
+                        http_url,
+                        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        data = resp.read()
+                    tmp_path = _TMP_IMG_DIR / f"drop_img_{int(time.time())}.png"
+                    tmp_path.write_bytes(data)
+                    # 验证是否为有效图片
+                    try:
+                        with Image.open(tmp_path) as _test:
+                            _test.verify()
+                        self.set_image(str(tmp_path))
+                        return True
+                    except Exception:
+                        tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        return False
+
+    def _try_from_html(self) -> bool:
+        html = self.mimeData.html()
         if html:
             match = re.search(r'<img[^>]+src\s*=\s*["\']([^"\']+)["\']', html, re.IGNORECASE)
             if match:
                 src = match.group(1)
-                if src.startswith("http://") or src.startswith("https://") or src.startswith("//"):
-                    QMessageBox.information(
-                        self, "提示",
-                        "该图片为在线链接，无法直接读取。\n请先右键「图片另存为」保存到本地，再拖入本软件；或用截图方式获取。"
-                    )
-                    self._set_default_style()
-                    return
-                else:
-                    self.set_image(src)
-                    self._set_default_style()
-                    return
+                # 尝试作为相对路径加载
+                if not src.startswith("http://") and not src.startswith("https://") and not src.startswith("//"):
+                    try:
+                        with Image.open(src) as _test:
+                            _test.verify()
+                        self.set_image(src)
+                        return True
+                    except Exception:
+                        pass
 
-        if event.mimeData().hasImage():
-            qimg = QImage(event.mimeData().imageData())
-            if not qimg.isNull():
+                # 尝试下载在线图片
+                full_url = src
+                if full_url.startswith("//"):
+                    full_url = "https:" + full_url
+                if full_url.startswith("http://") or full_url.startswith("https://"):
+                    try:
+                        req = urllib.request.Request(
+                            full_url,
+                            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+                        )
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            data = resp.read()
+                        tmp_path = _TMP_IMG_DIR / f"drop_img_{int(time.time())}.png"
+                        tmp_path.write_bytes(data)
+                        try:
+                            with Image.open(tmp_path) as _test:
+                                _test.verify()
+                            self.set_image(str(tmp_path))
+                            return True
+                        except Exception:
+                            tmp_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+        return False
+
+    def dropEvent(self, event: QDropEvent):
+        self.mimeData = event.mimeData()
+
+        # 优先级 1：直接取拖拽图像数据（大多数浏览器支持）
+        if self._try_from_image_data():
+            self._set_default_style()
+            return
+
+        # 优先级 2：本地文件路径 或 远程 URL 自动下载
+        if self._try_from_urls():
+            self._set_default_style()
+            return
+
+        # 优先级 3：从 HTML 中提取图片
+        if self._try_from_html():
+            self._set_default_style()
+            return
+
+        # 最后：尝试将文本内容当作 URL 下载
+        text = self.mimeData.text().strip()
+        if text.startswith("http://") or text.startswith("https://"):
+            try:
+                req = urllib.request.Request(
+                    text,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = resp.read()
                 tmp_path = _TMP_IMG_DIR / f"drop_img_{int(time.time())}.png"
-                qimg.save(str(tmp_path), "PNG")
-                self.set_image(str(tmp_path))
-                self._set_default_style()
-                return
+                tmp_path.write_bytes(data)
+                try:
+                    with Image.open(tmp_path) as _test:
+                        _test.verify()
+                    self.set_image(str(tmp_path))
+                    self._set_default_style()
+                    return
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
-        QMessageBox.warning(self, "提示", "请拖入有效的图片文件")
+        QMessageBox.warning(self, "提示", "无法识别该拖拽内容为图片，请尝试其他方式（右键另存为后拖入 / 截图后粘贴）")
         self._set_default_style()
 
     def mousePressEvent(self, event):
@@ -396,7 +478,7 @@ class ImageDropArea(QWidget):
         self.current_pixmap = None
         self.image_label.clear()
         self.image_label.setText("将图片拖拽至此\n或点击下方【浏览】按钮")
-        self.info_label.setText("支持 PNG、JPG、WebP、网页图片\n超长边自动缩放；PNG 保无损、透明转白底、长图按面积缩放")
+        self.info_label.setText("支持：本地图片 / 网页图片直接拖拽 / 截图粘贴\n超长边自动缩放；PNG 保无损、透明转白底、长图按面积缩放")
 
     def resizeEvent(self, event):
         self._update_pixmap()
