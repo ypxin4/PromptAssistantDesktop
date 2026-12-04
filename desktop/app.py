@@ -23,8 +23,7 @@ from PySide6.QtCore import QSize
 from core.model_client import ModelClient, ModelError
 from core.store import (
     get_api_key, load_config,
-    load_user_rules, save_config, save_user_rules, set_api_key,
-    app_data_dir
+    load_user_rules, save_config, save_user_rules, set_api_key
 )
 
 MODERN_QSS = """
@@ -239,7 +238,7 @@ class ImageDropArea(QWidget):
         qimg = QImage(path)
         if not qimg.isNull():
             self.current_pixmap = QPixmap.fromImage(qimg)
-            
+
             self.setToolTip(path)
             try:
                 file_size_kb = Path(path).stat().st_size / 1024
@@ -247,7 +246,7 @@ class ImageDropArea(QWidget):
                 self.info_label.setText(f"原图大小：{size_text}\n点击运行后将进行极速压缩")
             except:
                 pass
-                
+
             # 先设置文本撑开布局，延迟更新图片防止瞬间跳动
             QTimer.singleShot(10, self._update_pixmap)
         else:
@@ -255,10 +254,10 @@ class ImageDropArea(QWidget):
 
     def show_compressed_image(self, compressed_pixmap: QPixmap, size_kb: float):
         self.current_pixmap = compressed_pixmap
-        
+
         # 改为两行显示，并先更新文本
         self.info_label.setText(f"✅ 已极限压缩至 {size_kb:.1f} KB，正在分析中...\n(发送给 AI 的就是这张图)")
-        
+
         # 延迟更新图片，避免布局重算导致的跳位
         QTimer.singleShot(10, self._update_pixmap)
 
@@ -275,7 +274,7 @@ class ImageDropArea(QWidget):
 
 
 class TaskPage(QWidget):
-    def __init__(self, mode: str, title: str, rule_items: list[tuple[str, str]] | None = None):
+    def __init__(self, mode: str, title: str, rule_items: list[tuple[str, str]] | None = None, default_rule_id: str | None = None):
         super().__init__()
         self.mode = mode
         self.rule_items = rule_items or []
@@ -291,6 +290,10 @@ class TaskPage(QWidget):
             self.rule_combo = QComboBox()
             for label, rule_id in self.rule_items:
                 self.rule_combo.addItem(label, rule_id)
+            if default_rule_id is not None:
+                idx = self.rule_combo.findData(default_rule_id)
+                if idx >= 0:
+                    self.rule_combo.setCurrentIndex(idx)
             rule_layout.addWidget(self.rule_combo, 1)
             layout.addWidget(rule_box)
 
@@ -389,37 +392,11 @@ class MainWindow(QMainWindow):
         self.api_key = get_api_key(self.config)
         self.rules = load_user_rules()
 
-        self._auto_clean_rules_once()
-
         self.worker: GenerateWorker | None = None
         self.active_output: QPlainTextEdit | None = None
         self.generate_buttons: list[QPushButton] = []
         self._build_ui()
         self.centralWidget().layout().setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-
-    def _auto_clean_rules_once(self):
-        flag_path = app_data_dir() / ".rule_cleaned_v1"
-        if flag_path.exists():
-            return
-
-        changed = False
-        expand = self.rules.get("expand_prompts", {})
-        if isinstance(expand, dict):
-            keys_to_del = [k for k, v in expand.items() if "通用" not in v.get("name", "")]
-            for k in keys_to_del:
-                del expand[k]
-                changed = True
-
-        vision = self.rules.get("vision_prompts", {})
-        if isinstance(vision, dict):
-            keys_to_del = [k for k, v in vision.items() if "像素级描述" not in v.get("name", "")]
-            for k in keys_to_del:
-                del vision[k]
-                changed = True
-
-        if changed:
-            save_user_rules(self.rules)
-        flag_path.touch()
 
     def _build_ui(self):
         central = QWidget()
@@ -432,12 +409,13 @@ class MainWindow(QMainWindow):
 
         expand_items = self._get_prompt_items("expand_prompts")
         caption_items = self._get_prompt_items("vision_prompts")
+        default_sel = self.rules.get("default_selection", {}) or {}
 
-        self.caption_page = TaskPage("caption", "图片反推", caption_items)
+        self.caption_page = TaskPage("caption", "图片反推", caption_items, default_sel.get("vision_prompts"))
         self.caption_page.generate_button.clicked.connect(lambda: self._run_task(self.caption_page))
         tabs.addTab(self.caption_page, "图片反推")
 
-        self.expand_page = TaskPage("expand", "提示词优化", expand_items)
+        self.expand_page = TaskPage("expand", "提示词优化", expand_items, default_sel.get("expand_prompts"))
         self.expand_page.generate_button.clicked.connect(lambda: self._run_task(self.expand_page))
         tabs.addTab(self.expand_page, "提示词优化")
 
@@ -493,9 +471,13 @@ class MainWindow(QMainWindow):
         save_btn.setObjectName("primaryBtn")
         save_btn.clicked.connect(self._save_current_rule)
 
+        set_default_btn = QPushButton("⭐ 设为默认")
+        set_default_btn.clicked.connect(self._set_current_as_default)
+
         btn_row.addWidget(add_btn)
         btn_row.addWidget(del_btn)
         btn_row.addStretch()
+        btn_row.addWidget(set_default_btn)
         btn_row.addWidget(save_btn)
 
         layout.addLayout(btn_row)
@@ -593,14 +575,42 @@ class MainWindow(QMainWindow):
                 except Exception as exc:
                     QMessageBox.critical(self, "保存失败", str(exc))
 
-    def _refresh_main_pages(self):
-        self.caption_page.rule_combo.clear()
-        for label, rule_id in self._get_prompt_items("vision_prompts"):
-            self.caption_page.rule_combo.addItem(label, rule_id)
+    def _set_current_as_default(self):
+        group_name = self.rule_category_combo.currentData()
+        rule_id = self.rule_combo.currentData()
+        if not rule_id:
+            QMessageBox.warning(self, "提示", "当前分类下还没有可选的规则，请先新增一条。")
+            return
+        defaults = self.rules.setdefault("default_selection", {})
+        defaults[group_name] = rule_id
+        try:
+            save_user_rules(self.rules)
+            QMessageBox.information(
+                self, "已设置",
+                f"已将「{self.rule_combo.currentText()}」设为「{self.rule_category_combo.currentText()}」的默认规则。\n下次启动将自动选中。"
+            )
+            self._refresh_main_pages()
+        except Exception as exc:
+            QMessageBox.critical(self, "保存失败", str(exc))
 
-        self.expand_page.rule_combo.clear()
-        for label, rule_id in self._get_prompt_items("expand_prompts"):
-            self.expand_page.rule_combo.addItem(label, rule_id)
+    def _refresh_main_pages(self):
+        self._refresh_page_combo(self.caption_page, "vision_prompts")
+        self._refresh_page_combo(self.expand_page, "expand_prompts")
+
+    def _refresh_page_combo(self, page: TaskPage, group_name: str):
+        combo = getattr(page, "rule_combo", None)
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        combo.clear()
+        for label, rule_id in self._get_prompt_items(group_name):
+            combo.addItem(label, rule_id)
+        default_id = (self.rules.get("default_selection", {}) or {}).get(group_name)
+        if default_id is not None:
+            idx = combo.findData(default_id)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
     # ================================================
 
     def _build_settings_page(self) -> QWidget:
@@ -723,6 +733,10 @@ class MainWindow(QMainWindow):
             if not user_text:
                 QMessageBox.warning(self, "提示", "请输入需要优化的提示词。")
                 return
+            rule_combo = getattr(page, "rule_combo", None)
+            if rule_combo is None or rule_combo.currentData() is None:
+                QMessageBox.warning(self, "提示", "当前还没有可用的规则，请先在「规则管理」中新增一条规则。")
+                return
             rule = self.rules.get("expand_prompts", {}).get(page.rule_combo.currentData(), {})
             system_prompt = str(rule.get("content", ""))
 
@@ -730,6 +744,10 @@ class MainWindow(QMainWindow):
             image_path = page.image_drop.image_path
             if not image_path:
                 QMessageBox.warning(self, "提示", "请拖拽或选择一张参考图片。")
+                return
+            rule_combo = getattr(page, "rule_combo", None)
+            if rule_combo is None or rule_combo.currentData() is None:
+                QMessageBox.warning(self, "提示", "当前还没有可用的规则，请先在「规则管理」中新增一条规则。")
                 return
             rule = self.rules.get("vision_prompts", {}).get(page.rule_combo.currentData(), {})
             system_prompt = str(rule.get("content", ""))
