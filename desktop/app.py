@@ -767,6 +767,7 @@ class MainWindow(QMainWindow):
         self.active_output: QPlainTextEdit | None = None
         self.generate_buttons: list[QPushButton] = []
         self._models_worker: FetchModelsWorker | None = None
+        self._notes_editing = False
         self._build_ui()
         self.centralWidget().layout().setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
 
@@ -1112,27 +1113,30 @@ class MainWindow(QMainWindow):
         note.setWordWrap(True)
         layout.addWidget(note)
 
-        # ---- 7. 我的备注（独立保存，与上方「保存设置」互不影响）----
-        ref_box = QGroupBox("高级参数参考 / 我的备注（可编辑）")
+        # ---- 7. 备注：只读，点「编辑」才可修改 ----
+        ref_box = QGroupBox("高级参数参考")
         ref_layout = QVBoxLayout(ref_box)
 
+        header_row = QHBoxLayout()
+        header_row.setSpacing(8)
+        notes_title = QLabel("备注")
+        notes_title.setStyleSheet("color: #333; font-weight: 600;")
+        header_row.addWidget(notes_title)
+        header_row.addStretch()
+        self.notes_edit_btn = QPushButton("编辑")
+        self.notes_edit_btn.setFixedWidth(80)
+        self.notes_edit_btn.setToolTip("点击后可修改备注内容")
+        self.notes_edit_btn.clicked.connect(self._toggle_notes_edit)
+        header_row.addWidget(self.notes_edit_btn)
+        ref_layout.addLayout(header_row)
+
         self.payload_ref_edit = QPlainTextEdit()
-        self.payload_ref_edit.setReadOnly(False)
+        self.payload_ref_edit.setReadOnly(True)
         self.payload_ref_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.payload_ref_edit.setFixedHeight(260)
         notes = self.config.get("payload_notes")
         self.payload_ref_edit.setPlainText(PAYLOAD_REFERENCE if notes is None else str(notes))
-        self.payload_ref_edit.setPlaceholderText("可以在这里随手记一些模型参数、服务商备注、常用请求体……")
         ref_layout.addWidget(self.payload_ref_edit)
-
-        ref_btn_row = QHBoxLayout()
-        ref_btn_row.addStretch()
-        self.save_notes_button = QPushButton("保存编辑")
-        self.save_notes_button.setFixedWidth(100)
-        self.save_notes_button.setToolTip("只保存下面的备注内容，不影响上方设置")
-        self.save_notes_button.clicked.connect(self._save_payload_notes)
-        ref_btn_row.addWidget(self.save_notes_button)
-        ref_layout.addLayout(ref_btn_row)
 
         layout.addWidget(ref_box)
         layout.addStretch()
@@ -1140,6 +1144,34 @@ class MainWindow(QMainWindow):
         # 放在最后连接，避免构建过程中触发槽函数
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         return page
+
+    # ---------- 备注编辑流程 ----------
+
+    def _toggle_notes_edit(self):
+        if not self._notes_editing:
+            # 进入编辑
+            self._notes_editing = True
+            self.payload_ref_edit.setReadOnly(False)
+            self.payload_ref_edit.setFocus()
+            self.payload_ref_edit.moveCursor(self.payload_ref_edit.textCursor().MoveOperation.End)
+            self.notes_edit_btn.setText("保存")
+            self.notes_edit_btn.setToolTip("保存备注内容")
+            QMessageBox.information(self, "编辑备注", "已进入编辑模式，修改完成后点「保存」。")
+            return
+
+        # 保存
+        try:
+            self.config["payload_notes"] = self.payload_ref_edit.toPlainText()
+            save_config(self.config)
+        except Exception as exc:
+            QMessageBox.critical(self, "保存失败", f"备注保存失败：{exc}")
+            return
+
+        self._notes_editing = False
+        self.payload_ref_edit.setReadOnly(True)
+        self.notes_edit_btn.setText("编辑")
+        self.notes_edit_btn.setToolTip("点击后可修改备注内容")
+        QMessageBox.information(self, "已保存", "备注已保存。")
 
     # ---------- Base URL 历史记录 ----------
 
@@ -1237,16 +1269,6 @@ class MainWindow(QMainWindow):
         directory = QFileDialog.getExistingDirectory(self, "选择网页图片保存路径", start_dir)
         if directory:
             self.web_drop_dir_edit.setText(directory)
-
-    def _save_payload_notes(self):
-        """只保存备注框内容，不动其他设置。"""
-        try:
-            self.config["payload_notes"] = self.payload_ref_edit.toPlainText()
-            save_config(self.config)
-            self.save_notes_button.setText("已保存")
-            QTimer.singleShot(1200, lambda: self.save_notes_button.setText("保存编辑"))
-        except Exception as exc:
-            QMessageBox.critical(self, "保存失败", str(exc))
 
     def _save_settings(self):
         custom_payload = self.custom_payload_edit.toPlainText().strip()
