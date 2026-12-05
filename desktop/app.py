@@ -687,15 +687,16 @@ class TaskPage(QWidget):
         self.output_edit.setReadOnly(True)
         self.output_edit.setPlaceholderText("生成的提示词将在此处实时显示...")
 
-        # 输出框下方的统计条：Token 消耗 / 字数 / 耗时
+        # 输出框下方的统计条：模型 / Token 消耗 / 字数 / 耗时
         self.stats_label = QLabel()
         self.stats_label.setWordWrap(True)
-        self.stats_label.setText("生成完成后将在此显示：Token 消耗、字数与耗时")
+        self.stats_label.setText("生成完成后将在此显示：所用模型、Token 消耗、字数与耗时")
         self.stats_label.setStyleSheet(
             "color: #666; background-color: #f6f7f9; border: 1px solid #e2e5ea;"
             " border-radius: 6px; padding: 4px 8px; font-size: 12px;"
         )
         self.stats_label.setToolTip(
+            "模型名为本次请求实际使用的模型（设置页保存的那个）。\n"
             "Token 优先显示服务端返回的真实用量：输入含系统提示词与图片，输出为生成文本。\n"
             "若服务端未返回用量，则退回本地估算：中日韩文字约 1 字≈1 Token、其余约 4 字符≈1 Token，且不含图片。"
         )
@@ -1504,6 +1505,7 @@ class MainWindow(QMainWindow):
         output_text = self.active_output.toPlainText()
         chars = len("".join(output_text.split()))          # 字数不含空白
         elapsed = max(0.0, time.time() - self._gen_started_at) if self._gen_started_at else 0.0
+        model_name = str(self.config.get("model", "")).strip() or "未知模型"
 
         usage = self._gen_usage or {}
         in_tok = int(usage.get("prompt_tokens") or 0)
@@ -1512,7 +1514,7 @@ class MainWindow(QMainWindow):
         if in_tok or out_tok:
             # 服务端返回了真实用量（含图片 token）
             text = (
-                f"本次消耗：{in_tok + out_tok:,} Token"
+                f"模型 {model_name} ｜ 本次消耗：{in_tok + out_tok:,} Token"
                 f"（输入 {in_tok:,} / 输出 {out_tok:,}，服务端实测）"
                 f" ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
             )
@@ -1521,7 +1523,7 @@ class MainWindow(QMainWindow):
             in_tok = self._gen_input_tokens
             out_tok = estimate_tokens(output_text)
             text = (
-                f"本次消耗：约 {in_tok + out_tok:,} Token"
+                f"模型 {model_name} ｜ 本次消耗：约 {in_tok + out_tok:,} Token"
                 f"（输入 ≈{in_tok:,} / 输出 ≈{out_tok:,}，本地估算）"
                 f" ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
             )
