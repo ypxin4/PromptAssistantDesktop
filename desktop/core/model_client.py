@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Generator
+from typing import Any, Generator, Union
 
 import requests
 
 
 class ModelError(RuntimeError):
     pass
+
+
+# chat_stream 的分片类型：
+#   str  = 正常的文本增量
+#   dict = {"type": "usage", "prompt_tokens": ..., "completion_tokens": ...} 服务端返回的真实用量
+StreamChunk = Union[str, dict[str, Any]]
 
 
 class ModelClient:
@@ -20,7 +26,7 @@ class ModelClient:
         system_prompt: str,
         user_text: str,
         images_data: list[tuple[str, str]] | None = None,
-    ) -> Generator[str, None, None]:
+    ) -> Generator[StreamChunk, None, None]:
         # images_data 格式: [(mime_type, base64_string), ...]
         images_data = images_data or []
         provider = self.config.get("provider", "openai_compatible")
@@ -35,7 +41,7 @@ class ModelClient:
         system_prompt: str,
         user_text: str,
         images_data: list[tuple[str, str]],
-    ) -> Generator[str, None, None]:
+    ) -> Generator[StreamChunk, None, None]:
         base_url = str(self.config.get("base_url", "")).strip().rstrip("/")
         if not base_url:
             raise ModelError("Base URL 不能为空")
@@ -65,6 +71,9 @@ class ModelClient:
                 user_message,
             ],
             "stream": True,
+            # 要求服务端在流结束时附带真实 token 用量
+            # （放在 custom_payload 之前，允许用自定义 payload 覆盖）
+            "stream_options": {"include_usage": True},
         }
 
         custom_payload_str = str(self.config.get("custom_payload", "")).strip()
@@ -84,6 +93,22 @@ class ModelClient:
         except requests.RequestException as exc:
             raise ModelError(f"网络请求失败：{exc}") from exc
 
+        # 部分本地/旧版服务不认识 stream_options 会报 400，去掉后重试一次
+        if (
+            not response.ok
+            and response.status_code == 400
+            and "stream_options" in payload
+            and "stream_options" in response.text.lower()
+        ):
+            payload.pop("stream_options", None)
+            try:
+                response = self.session.post(
+                    endpoint, headers=headers, json=payload,
+                    timeout=float(self.config.get("timeout", 180)), stream=True,
+                )
+            except requests.RequestException as exc:
+                raise ModelError(f"网络请求失败：{exc}") from exc
+
         if not response.ok:
             raise ModelError(f"模型接口返回 HTTP {response.status_code}：\n{response.text[:2000]}")
 
@@ -97,6 +122,14 @@ class ModelClient:
                     break
                 try:
                     data = json.loads(data_str)
+                    # 真实用量（include_usage 开启后，最后一个分片会带 usage，choices 为空）
+                    usage = data.get("usage")
+                    if isinstance(usage, dict) and usage:
+                        yield {
+                            "type": "usage",
+                            "prompt_tokens": usage.get("prompt_tokens"),
+                            "completion_tokens": usage.get("completion_tokens"),
+                        }
                     choices = data.get("choices") or []
                     if choices:
                         delta = choices[0].get("delta", {})
@@ -112,7 +145,7 @@ class ModelClient:
         system_prompt: str,
         user_text: str,
         images_data: list[tuple[str, str]],
-    ) -> Generator[str, None, None]:
+    ) -> Generator[StreamChunk, None, None]:
         base_url = str(self.config.get("base_url", "http://localhost:11434/")).strip().rstrip("/")
         endpoint = base_url if base_url.endswith("/api/chat") else f"{base_url}/api/chat"
 
@@ -162,6 +195,15 @@ class ModelClient:
                 if content_piece:
                     yield content_piece
                 if data.get("done"):
+                    # Ollama 在结束块返回真实用量（含图片 token）
+                    prompt_tokens = data.get("prompt_eval_count")
+                    completion_tokens = data.get("eval_count")
+                    if prompt_tokens is not None or completion_tokens is not None:
+                        yield {
+                            "type": "usage",
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                        }
                     break
             except json.JSONDecodeError:
                 continue
