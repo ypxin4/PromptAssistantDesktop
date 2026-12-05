@@ -374,8 +374,29 @@ class BoundedTextEdit(QPlainTextEdit):
         return QSize(80, 60)
 
 
+# 中日韩文字（含假名、谚文）与全角符号：估算时按「1 字 ≈ 1 Token」计
+_CJK_RE = re.compile(
+    r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff"
+    r"\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]"
+)
+
+
+def estimate_tokens(text: str) -> int:
+    """本地粗估 token 数（服务端未返回真实用量时的兜底）。
+
+    经验值：中日韩文字约 1 字 ≈ 1 Token；其余字符约 4 个 ≈ 1 Token。
+    注意：此估算不含图片所占 token；服务端返回真实用量时不再使用本函数。
+    """
+    if not text:
+        return 0
+    cjk_count = len(_CJK_RE.findall(text))
+    other_count = len(text) - cjk_count
+    return cjk_count + (other_count + 3) // 4
+
+
 class GenerateWorker(QThread):
     chunk_received = Signal(str)
+    usage_received = Signal(dict)   # 服务端返回的真实 token 用量
     failed = Signal(str)
 
     def __init__(self, config: dict[str, Any], system_prompt: str, user_text: str, images_data: list[tuple[str, str]]):
@@ -389,7 +410,10 @@ class GenerateWorker(QThread):
         try:
             client = ModelClient(self.config)
             for chunk in client.chat_stream(self.system_prompt, self.user_text, self.images_data):
-                self.chunk_received.emit(chunk)
+                if isinstance(chunk, dict):
+                    self.usage_received.emit(chunk)   # 用量分片
+                else:
+                    self.chunk_received.emit(chunk)
         except ModelError as exc:
             self.failed.emit(str(exc))
         except Exception as exc:
@@ -663,6 +687,19 @@ class TaskPage(QWidget):
         self.output_edit.setReadOnly(True)
         self.output_edit.setPlaceholderText("生成的提示词将在此处实时显示...")
 
+        # 输出框下方的统计条：Token 消耗 / 字数 / 耗时
+        self.stats_label = QLabel()
+        self.stats_label.setWordWrap(True)
+        self.stats_label.setText("生成完成后将在此显示：Token 消耗、字数与耗时")
+        self.stats_label.setStyleSheet(
+            "color: #666; background-color: #f6f7f9; border: 1px solid #e2e5ea;"
+            " border-radius: 6px; padding: 4px 8px; font-size: 12px;"
+        )
+        self.stats_label.setToolTip(
+            "Token 优先显示服务端返回的真实用量：输入含系统提示词与图片，输出为生成文本。\n"
+            "若服务端未返回用量，则退回本地估算：中日韩文字约 1 字≈1 Token、其余约 4 字符≈1 Token，且不含图片。"
+        )
+
         if mode == "caption":
             self.image_drop = ImageDropArea(self)
             right_widget = QWidget()
@@ -672,6 +709,7 @@ class TaskPage(QWidget):
             right_layout.addWidget(self.source_edit, 1)
             right_layout.addWidget(QLabel("生成结果："))
             right_layout.addWidget(self.output_edit, 2)
+            right_layout.addWidget(self.stats_label)
             self.splitter.addWidget(self.image_drop)
             self.splitter.addWidget(right_widget)
             self.splitter.setSizes([500, 700])
@@ -682,6 +720,7 @@ class TaskPage(QWidget):
             output_group = QGroupBox("生成结果")
             output_layout = QVBoxLayout(output_group)
             output_layout.addWidget(self.output_edit)
+            output_layout.addWidget(self.stats_label)
             self.splitter.addWidget(input_group)
             self.splitter.addWidget(output_group)
             self.splitter.setSizes([600, 600])
@@ -765,6 +804,10 @@ class MainWindow(QMainWindow):
 
         self.worker: GenerateWorker | None = None
         self.active_output: QPlainTextEdit | None = None
+        self.active_stats_label: QLabel | None = None
+        self._gen_input_tokens = 0
+        self._gen_usage: dict | None = None
+        self._gen_started_at = 0.0
         self.generate_buttons: list[QPushButton] = []
         self._models_worker: FetchModelsWorker | None = None
         self._notes_editing = False
@@ -1393,6 +1436,10 @@ class MainWindow(QMainWindow):
         request_config["api_key"] = self.api_key
         self.active_output = page.output_edit
         self.active_output.clear()
+        self.active_stats_label = page.stats_label
+        self._gen_usage = None
+        self._gen_input_tokens = estimate_tokens(system_prompt) + estimate_tokens(user_text)
+        page.stats_label.setText("正在生成...")
 
         for btn in self.generate_buttons:
             btn.setEnabled(False)
@@ -1419,6 +1466,9 @@ class MainWindow(QMainWindow):
                 for btn in self.generate_buttons:
                     btn.setEnabled(True)
                 page.generate_button.setText(page.original_btn_text)
+                self.active_output = None
+                self.active_stats_label = None
+                self._gen_usage = None
                 return
 
         page.generate_button.setText("正在生成，请稍候...")
@@ -1426,8 +1476,10 @@ class MainWindow(QMainWindow):
 
         self.worker = GenerateWorker(request_config, system_prompt, user_text, images_data)
         self.worker.chunk_received.connect(self._generation_chunk)
+        self.worker.usage_received.connect(self._generation_usage)
         self.worker.failed.connect(self._generation_failed)
         self.worker.finished.connect(lambda: self._generation_finished(page))
+        self._gen_started_at = time.time()
         self.worker.start()
 
     def _generation_chunk(self, text: str):
@@ -1437,6 +1489,43 @@ class MainWindow(QMainWindow):
             cursor.insertText(text)
             self.active_output.setTextCursor(cursor)
             self.active_output.ensureCursorVisible()
+            self._refresh_stats()
+
+    def _generation_usage(self, usage: dict):
+        """收到服务端返回的真实 token 用量（流结束前到达）。"""
+        self._gen_usage = usage
+        if self.active_output and self.active_output.toPlainText().strip():
+            self._refresh_stats()
+
+    def _refresh_stats(self):
+        if not self.active_stats_label or not self.active_output:
+            return
+
+        output_text = self.active_output.toPlainText()
+        chars = len("".join(output_text.split()))          # 字数不含空白
+        elapsed = max(0.0, time.time() - self._gen_started_at) if self._gen_started_at else 0.0
+
+        usage = self._gen_usage or {}
+        in_tok = int(usage.get("prompt_tokens") or 0)
+        out_tok = int(usage.get("completion_tokens") or 0)
+
+        if in_tok or out_tok:
+            # 服务端返回了真实用量（含图片 token）
+            text = (
+                f"本次消耗：{in_tok + out_tok:,} Token"
+                f"（输入 {in_tok:,} / 输出 {out_tok:,}，服务端实测）"
+                f" ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
+            )
+        else:
+            # 服务端没给用量，退回本地估算
+            in_tok = self._gen_input_tokens
+            out_tok = estimate_tokens(output_text)
+            text = (
+                f"本次消耗：约 {in_tok + out_tok:,} Token"
+                f"（输入 ≈{in_tok:,} / 输出 ≈{out_tok:,}，本地估算）"
+                f" ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
+            )
+        self.active_stats_label.setText(text)
 
     def _generation_failed(self, message: str):
         QMessageBox.critical(self, "生成失败", message)
@@ -1445,6 +1534,17 @@ class MainWindow(QMainWindow):
         for btn in self.generate_buttons:
             btn.setEnabled(True)
         page.generate_button.setText(page.original_btn_text)
+
+        if self.active_output and self.active_output.toPlainText().strip():
+            self._refresh_stats()
+        elif self.active_stats_label is not None:
+            self.active_stats_label.setText("本次未生成内容（请查看错误提示）")
+
+        self.active_output = None
+        self.active_stats_label = None
+        self._gen_usage = None
+        self._gen_input_tokens = 0
+        self._gen_started_at = 0.0
 
         if self.worker:
             self.worker.deleteLater()
