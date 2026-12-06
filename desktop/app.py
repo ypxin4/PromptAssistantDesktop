@@ -14,8 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from PySide6.QtCore import QThread, Qt, Signal, QTimer, QBuffer
-from PySide6.QtGui import QGuiApplication, QPixmap, QDragEnterEvent, QDropEvent, QImage
+from PySide6.QtCore import QThread, Qt, Signal, QTimer, QBuffer, QEvent
+from PySide6.QtGui import (
+    QGuiApplication, QPixmap, QDragEnterEvent, QDropEvent, QImage, QKeySequence
+)
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -424,6 +426,7 @@ class ImageDropArea(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.StrongFocus)   # 让图片区能接收 Ctrl+V
         self.setObjectName("ImageDropArea")
         self.image_path = ""
         self.current_pixmap: QPixmap | None = None
@@ -461,18 +464,26 @@ class ImageDropArea(QWidget):
     def dragLeaveEvent(self, event):
         self._set_default_style()
 
-    def _try_from_image_data(self) -> bool:
-        if self.mimeData.hasImage():
-            qimg = QImage(self.mimeData.imageData())
-            if not qimg.isNull():
-                buf = QBuffer()
-                buf.open(QBuffer.ReadWrite)
-                qimg.save(buf, "PNG")
-                path = save_web_drop_bytes(bytes(buf.data()))
-                if path is not None:
-                    self.set_image(str(path))
-                    return True
+    def _set_from_qimage(self, qimg: QImage) -> bool:
+        """把内存中的 QImage 去重保存后设为当前图片。"""
+        if qimg is None or qimg.isNull():
+            return False
+        buf = QBuffer()
+        buf.open(QBuffer.ReadWrite)
+        if not qimg.save(buf, "PNG"):
+            return False
+        path = save_web_drop_bytes(bytes(buf.data()))
+        if path is not None:
+            self.set_image(str(path))
+            return True
         return False
+
+    def _try_from_image_data(self) -> bool:
+        if not self.mimeData.hasImage():
+            return False
+        data = self.mimeData.imageData()
+        qimg = data.toImage() if isinstance(data, QPixmap) else QImage(data)
+        return self._set_from_qimage(qimg)
 
     def _try_from_urls(self) -> bool:
         for url in self.mimeData.urls():
@@ -537,6 +548,73 @@ class ImageDropArea(QWidget):
                         pass
         return False
 
+    def paste_from_clipboard(self) -> bool:
+        """从系统剪贴板读取图片。
+
+        支持：
+        - 截图 / 复制的图片数据（QQ、微信、系统截图等）
+        - 在资源管理器中复制的本地图片文件
+        - 复制的网页图片地址（http/https）
+        """
+        mime = QGuiApplication.clipboard().mimeData()
+        if mime is None:
+            return False
+
+        # 1) 剪贴板里直接是图片数据（最常见：截图后 Ctrl+V）
+        if mime.hasImage():
+            data = mime.imageData()
+            qimg = data.toImage() if isinstance(data, QPixmap) else QImage(data)
+            if not qimg.isNull() and self._set_from_qimage(qimg):
+                return True
+
+        # 2) 剪贴板里是文件路径（资源管理器里复制了图片文件）
+        if mime.hasUrls():
+            for url in mime.urls():
+                path = url.toLocalFile()
+                if path:
+                    try:
+                        with Image.open(path) as _test:
+                            _test.verify()
+                    except Exception:
+                        continue
+                    self.set_image(path)
+                    return True
+
+                http_url = url.toString()
+                if http_url.startswith("http://") or http_url.startswith("https://"):
+                    try:
+                        req = urllib.request.Request(
+                            http_url,
+                            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+                        )
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            data = resp.read()
+                        saved = save_web_drop_bytes(data)
+                        if saved is not None:
+                            self.set_image(str(saved))
+                            return True
+                    except Exception:
+                        pass
+
+        # 3) 剪贴板里是图片 URL 文本
+        text = mime.text().strip() if mime.hasText() else ""
+        if text.startswith("http://") or text.startswith("https://"):
+            try:
+                req = urllib.request.Request(
+                    text,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = resp.read()
+                saved = save_web_drop_bytes(data)
+                if saved is not None:
+                    self.set_image(str(saved))
+                    return True
+            except Exception:
+                pass
+
+        return False
+
     def dropEvent(self, event: QDropEvent):
         self.mimeData = event.mimeData()
 
@@ -573,12 +651,26 @@ class ImageDropArea(QWidget):
         self._set_default_style()
 
     def mousePressEvent(self, event):
+        # 单击先获取焦点，之后可直接 Ctrl+V；打开文件改为双击
+        if event.button() == Qt.LeftButton:
+            self.setFocus(Qt.MouseFocusReason)
+
+    def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
             parent = self.parent()
             while parent and not hasattr(parent, "_choose_image"):
                 parent = parent.parent()
             if parent:
                 parent._choose_image()
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.Paste):
+            if self.paste_from_clipboard():
+                self._set_default_style()
+            else:
+                QMessageBox.warning(self, "提示", "剪贴板中没有可用的图片")
+            return
+        super().keyPressEvent(event)
 
     def _update_pixmap(self):
         if self.current_pixmap and not self.current_pixmap.isNull():
@@ -645,9 +737,9 @@ class ImageDropArea(QWidget):
         self.image_path = ""
         self.current_pixmap = None
         self.image_label.clear()
-        self.image_label.setText("将图片拖拽至此\n或点击下方【浏览】按钮")
+        self.image_label.setText("将图片拖拽至此\n或点击后按 Ctrl+V 粘贴（双击浏览文件）")
         self.info_label.setText(
-            "支持：本地图片 / 网页图片直接拖拽\n"
+            "支持：拖拽 / 粘贴（Ctrl+V）/ 双击选择本地图片\n"
             "网页图片自动保存到 文档/PromptAssistantWebDrops/"
         )
 
@@ -734,6 +826,11 @@ class TaskPage(QWidget):
             self.browse_button.clicked.connect(self._choose_image)
             button_row.addWidget(self.browse_button)
 
+            self.paste_button = QPushButton("粘贴图片 (Ctrl+V)")
+            self.paste_button.setObjectName("actionBtn")
+            self.paste_button.clicked.connect(self._paste_image)
+            button_row.addWidget(self.paste_button)
+
             self.open_web_drops_button = QPushButton("📁 打开网页图片目录")
             self.open_web_drops_button.setObjectName("actionBtn")
             self.open_web_drops_button.clicked.connect(self._open_web_drops)
@@ -776,6 +873,13 @@ class TaskPage(QWidget):
         if filename:
             self.image_drop.set_image(filename)
 
+    def _paste_image(self):
+        if not self.image_drop.paste_from_clipboard():
+            QMessageBox.information(
+                self, "提示",
+                "剪贴板中没有可用的图片。\n请先截图或复制一张图片再试。"
+            )
+
     def _open_web_drops(self):
         try:
             drop_dir = get_web_drop_dir()
@@ -814,6 +918,20 @@ class MainWindow(QMainWindow):
         self._notes_editing = False
         self._build_ui()
         self.centralWidget().layout().setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        QApplication.instance().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        # 图片反推页：在非文本输入控件上按 Ctrl+V，直接粘贴剪贴板图片
+        if event.type() == QEvent.KeyPress and event.matches(QKeySequence.Paste):
+            page = getattr(self, "caption_page", None)
+            if (page is not None and getattr(self, "tabs", None) is not None
+                    and self.tabs.currentWidget() is page):
+                focus = QApplication.focusWidget()
+                # 焦点在文本框/输入框时放行，保持正常文字粘贴
+                if not isinstance(focus, (QLineEdit, QPlainTextEdit)):
+                    if page.image_drop.paste_from_clipboard():
+                        return True
+        return super().eventFilter(obj, event)
 
     def _compress_max_dim(self) -> int:
         try:
@@ -838,6 +956,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         tabs = QTabWidget()
+        self.tabs = tabs
         layout.addWidget(tabs)
 
         expand_items = self._get_prompt_items("expand_prompts")
