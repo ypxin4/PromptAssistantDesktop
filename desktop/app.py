@@ -879,8 +879,8 @@ class MainWindow(QMainWindow):
 
         selector_row = QHBoxLayout()
         self.rule_category_combo = QComboBox()
-        self.rule_category_combo.addItem("提示词优化规则", "expand_prompts")
         self.rule_category_combo.addItem("图片反推规则", "vision_prompts")
+        self.rule_category_combo.addItem("提示词优化规则", "expand_prompts")
 
         self.rule_combo = QComboBox()
         selector_row.addWidget(self.rule_category_combo)
