@@ -396,88 +396,6 @@ def estimate_tokens(text: str) -> int:
     return cjk_count + (other_count + 3) // 4
 
 
-def _html_esc(text: str) -> str:
-    """把文本转义后再塞进 QLabel 的富文本，避免模型名里的特殊字符破坏排版。"""
-    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-# 各服务商在 usage 里标记「缓存命中」的字段路径，按顺序尝试，命中即用
-_CACHE_HIT_PATHS: tuple[tuple[str, ...], ...] = (
-    ("prompt_cache_hit_tokens",),                  # DeepSeek
-    ("cache_hit_tokens",),                         # 部分中转/兼容服务
-    ("cached_tokens",),                            # 少数服务平铺写法
-    ("cache_read_input_tokens",),                  # Anthropic 风格
-    ("prompt_tokens_details", "cached_tokens"),    # OpenAI / Qwen / Kimi
-    ("prompt_tokens_details", "cache_hit_tokens"),
-    ("input_tokens_details", "cached_tokens"),
-)
-
-# 对应的「未命中」字段，用于算出缓存总量（DeepSeek 会分别给命中/未命中）
-_CACHE_MISS_PATHS: tuple[tuple[str, ...], ...] = (
-    ("prompt_cache_miss_tokens",),
-    ("cache_miss_tokens",),
-    ("prompt_tokens_details", "cache_miss_tokens"),
-)
-
-
-def _dig_int(data: Any, path: tuple[str, ...]) -> int | None:
-    """按路径取整数值；任一层不是 dict 或值无法转 int 时返回 None。"""
-    cur: Any = data
-    for key in path:
-        if not isinstance(cur, dict):
-            return None
-        cur = cur.get(key)
-    if cur is None or isinstance(cur, bool):
-        return None
-    try:
-        return int(cur)
-    except (TypeError, ValueError):
-        return None
-
-
-def extract_cache_tokens(usage: dict | None) -> tuple[int | None, int | None]:
-    """从服务端 usage 里提取缓存命中情况。
-
-    返回 (命中 token 数, 缓存总量)：
-    - 命中为 None：服务商压根没返回缓存字段（≠ 未命中），调用方应显示「未返回」；
-    - 缓存总量为 None：说明服务商只给了命中量，占比由调用方按输入 token 估算。
-    """
-    if not isinstance(usage, dict):
-        return None, None
-
-    hit = None
-    for path in _CACHE_HIT_PATHS:
-        value = _dig_int(usage, path)
-        if value is not None:
-            hit = value
-            break
-    if hit is None:
-        return None, None
-
-    miss = None
-    for path in _CACHE_MISS_PATHS:
-        value = _dig_int(usage, path)
-        if value is not None:
-            miss = value
-            break
-
-    hit = max(0, hit)
-    if miss is not None:
-        total = max(hit + max(0, miss), hit)
-    else:
-        total = None
-    return hit, total
-
-
-STATS_TOOLTIP = (
-    "模型名为本次请求实际使用的模型（设置页保存的那个）。\n"
-    "Token 优先显示服务端返回的真实用量：输入含系统提示词与图片，输出为生成文本。\n"
-    "若服务端未返回用量，则退回本地估算：中日韩文字约 1 字≈1 Token、其余约 4 字符≈1 Token，且不含图片。\n"
-    "缓存命中：取自服务端 usage（OpenAI/Qwen 的 cached_tokens、DeepSeek 的 prompt_cache_hit_tokens 等）。\n"
-    "命中部分通常按更低价格计费，同一张图 + 同一套规则连续请求时才会命中；服务商未返回该字段时显示「未返回」。"
-)
-
-
 class GenerateWorker(QThread):
     chunk_received = Signal(str)
     usage_received = Signal(dict)   # 服务端返回的真实 token 用量
@@ -861,16 +779,19 @@ class TaskPage(QWidget):
         self.output_edit.setReadOnly(True)
         self.output_edit.setPlaceholderText("生成的提示词将在此处实时显示...")
 
-        # 输出框下方的统计条：模型 / Token 消耗 / 缓存命中 / 字数 / 耗时
+        # 输出框下方的统计条：模型 / Token 消耗 / 字数 / 耗时
         self.stats_label = QLabel()
         self.stats_label.setWordWrap(True)
-        self.stats_label.setTextFormat(Qt.TextFormat.RichText)
-        self.stats_label.setText("生成完成后将在此显示：所用模型、Token 消耗、缓存命中、字数与耗时")
+        self.stats_label.setText("生成完成后将在此显示：所用模型、Token 消耗、字数与耗时")
         self.stats_label.setStyleSheet(
             "color: #666; background-color: #f6f7f9; border: 1px solid #e2e5ea;"
             " border-radius: 6px; padding: 4px 8px; font-size: 12px;"
         )
-        self.stats_label.setToolTip(STATS_TOOLTIP)
+        self.stats_label.setToolTip(
+            "模型名为本次请求实际使用的模型（设置页保存的那个）。\n"
+            "Token 优先显示服务端返回的真实用量：输入含系统提示词与图片，输出为生成文本。\n"
+            "若服务端未返回用量，则退回本地估算：中日韩文字约 1 字≈1 Token、其余约 4 字符≈1 Token，且不含图片。"
+        )
 
         if mode == "caption":
             self.image_drop = ImageDropArea(self)
@@ -1696,34 +1617,6 @@ class MainWindow(QMainWindow):
         if self.active_output and self.active_output.toPlainText().strip():
             self._refresh_stats()
 
-    def _cache_html(self, usage: dict, prompt_tokens: int) -> tuple[str, str]:
-        """把缓存命中情况渲染成一小段富文本，同时给出用于 tooltip 的说明。
-
-        返回 (HTML 片段, tooltip 补充说明)。
-        """
-        hit, total = extract_cache_tokens(usage)
-        if hit is None:
-            return (
-                '<span style="color:#9a9a9a">缓存：未返回</span>',
-                "服务商没有返回缓存字段，无法判断是否命中。",
-            )
-        if hit <= 0:
-            return (
-                '<span style="color:#9a9a9a">缓存未命中</span>',
-                "本次请求的输入未命中缓存（首轮请求、或图片/规则有变化时通常如此）。",
-            )
-
-        base = prompt_tokens if prompt_tokens > 0 else (total or hit)
-        pct = (hit * 100.0 / base) if base else 0.0
-        note = f"缓存命中 {hit:,} Token，占本次输入 {pct:.1f}%（{hit:,}/{base:,}）。"
-        if total and prompt_tokens > 0 and total > prompt_tokens:
-            note += "（缓存统计口径与输入 token 不一致，占比已按输入计算）"
-        return (
-            f'<span style="color:#1e8e3e; font-weight:600">缓存命中 {hit:,} Token'
-            f"（占输入 {pct:.1f}%）</span>",
-            note,
-        )
-
     def _refresh_stats(self):
         if not self.active_stats_label or not self.active_output:
             return
@@ -1731,7 +1624,7 @@ class MainWindow(QMainWindow):
         output_text = self.active_output.toPlainText()
         chars = len("".join(output_text.split()))          # 字数不含空白
         elapsed = max(0.0, time.time() - self._gen_started_at) if self._gen_started_at else 0.0
-        model_name = _html_esc(str(self.config.get("model", "")).strip() or "未知模型")
+        model_name = str(self.config.get("model", "")).strip() or "未知模型"
 
         usage = self._gen_usage or {}
         in_tok = int(usage.get("prompt_tokens") or 0)
@@ -1739,25 +1632,21 @@ class MainWindow(QMainWindow):
 
         if in_tok or out_tok:
             # 服务端返回了真实用量（含图片 token）
-            head = (
+            text = (
                 f"模型 {model_name} ｜ 本次消耗：{in_tok + out_tok:,} Token"
                 f"（输入 {in_tok:,} / 输出 {out_tok:,}，服务端实测）"
+                f" ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
             )
-            cache_html, cache_note = self._cache_html(usage, in_tok)
         else:
-            # 服务端没给用量，退回本地估算；缓存自然也无从判断
+            # 服务端没给用量，退回本地估算
             in_tok = self._gen_input_tokens
             out_tok = estimate_tokens(output_text)
-            head = (
+            text = (
                 f"模型 {model_name} ｜ 本次消耗：约 {in_tok + out_tok:,} Token"
                 f"（输入 ≈{in_tok:,} / 输出 ≈{out_tok:,}，本地估算）"
+                f" ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
             )
-            cache_html = '<span style="color:#9a9a9a">缓存：不可用</span>'
-            cache_note = "服务端未返回用量，因此也无法显示缓存命中情况。"
-
-        text = f"{head} ｜ {cache_html} ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
         self.active_stats_label.setText(text)
-        self.active_stats_label.setToolTip(f"{STATS_TOOLTIP}\n\n本次：{cache_note}")
 
     def _generation_failed(self, message: str):
         QMessageBox.critical(self, "生成失败", message)
