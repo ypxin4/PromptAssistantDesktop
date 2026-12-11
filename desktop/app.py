@@ -16,7 +16,7 @@ from typing import Any
 from PIL import Image
 from PySide6.QtCore import QThread, Qt, Signal, QTimer, QBuffer, QEvent
 from PySide6.QtGui import (
-    QGuiApplication, QPixmap, QDragEnterEvent, QDropEvent, QImage, QKeySequence
+    QGuiApplication, QIcon, QPixmap, QDragEnterEvent, QDropEvent, QImage, QKeySequence
 )
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog,
@@ -200,6 +200,12 @@ def open_directory(path: Path):
         subprocess.run(["xdg-open", str(path)])
 
 
+def app_icon() -> QIcon:
+    """程序图标：desktop/assets/app.ico；文件缺失时返回空图标，不报错。"""
+    icon_path = Path(__file__).resolve().parent / "assets" / "app.ico"
+    return QIcon(str(icon_path)) if icon_path.exists() else QIcon()
+
+
 MODERN_QSS = """
 QMainWindow { background-color: #f5f6f8; }
 QTabWidget::pane { border: 1px solid #e0e0e0; background-color: #ffffff; border-radius: 8px; margin-top: 5px; }
@@ -368,6 +374,31 @@ def compress_image(
     return _pack(final_bytes, out_mime, new_w, new_h, action)
 
 
+def append_stream_text(edit: QPlainTextEdit, text: str) -> None:
+    """流式追加文本，并照顾用户的滚动位置。
+
+    规则：如果追加前光标/视口就在最底部，就跟着往下走（自动跟随）；
+    如果用户已经往上翻看，就原样保持滚动条位置，不把视图拽回底部。
+    插入时用独立游标，避免 setTextCursor / ensureCursorVisible 强制滚动。
+    """
+    if not text:
+        return
+    bar = edit.verticalScrollBar()
+    # QPlainTextEdit 的纵向滚动条以「行」为单位，这里用严格贴底判断：
+    # 只要用户往上翻了一行，就不再打断他
+    at_bottom = bar.value() >= bar.maximum()
+    keep_value = bar.value()
+
+    cursor = edit.textCursor()
+    cursor.movePosition(cursor.MoveOperation.End)
+    cursor.insertText(text)
+
+    if at_bottom:
+        bar.setValue(bar.maximum())
+    else:
+        bar.setValue(keep_value)
+
+
 class BoundedTextEdit(QPlainTextEdit):
     def sizeHint(self) -> QSize:
         return QSize(320, 160)
@@ -398,7 +429,8 @@ def estimate_tokens(text: str) -> int:
 
 class GenerateWorker(QThread):
     chunk_received = Signal(str)
-    usage_received = Signal(dict)   # 服务端返回的真实 token 用量
+    reasoning_received = Signal(str)   # 思考过程（思维链）增量
+    usage_received = Signal(dict)      # 服务端返回的真实 token 用量
     failed = Signal(str)
 
     def __init__(self, config: dict[str, Any], system_prompt: str, user_text: str, images_data: list[tuple[str, str]]):
@@ -413,7 +445,10 @@ class GenerateWorker(QThread):
             client = ModelClient(self.config)
             for chunk in client.chat_stream(self.system_prompt, self.user_text, self.images_data):
                 if isinstance(chunk, dict):
-                    self.usage_received.emit(chunk)   # 用量分片
+                    if chunk.get("type") == "reasoning":
+                        self.reasoning_received.emit(str(chunk.get("text") or ""))
+                    else:
+                        self.usage_received.emit(chunk)   # 用量分片
                 else:
                     self.chunk_received.emit(chunk)
         except ModelError as exc:
@@ -781,7 +816,9 @@ class TaskPage(QWidget):
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.source_edit = BoundedTextEdit()
-        self.source_edit.setPlaceholderText("输入编辑要求（可选）")
+        self.source_edit.setPlaceholderText(
+            "在这里粘贴或输入需要优化的提示词…" if mode == "expand" else "输入编辑要求（可选）"
+        )
         self.output_edit = BoundedTextEdit()
         self.output_edit.setReadOnly(True)
         self.output_edit.setPlaceholderText("生成的提示词将在此处实时显示...")
@@ -799,10 +836,40 @@ class TaskPage(QWidget):
             "模型名为本次请求实际使用的模型（设置页保存的那个）。\n"
             "「输入」含系统提示词与图片，「输出」为生成文本；两者之和即本次总量。\n"
             "命中 = 服务端缓存命中的提示词 token（按缓存价计费的部分），由服务商返回。\n"
-            "思考 = 本次推理/思维链消耗的 token，已包含在「输出」里（本工具不显示思考正文）。\n"
+            "思考 = 本次推理/思维链消耗的 token，已包含在「输出」里（正文见「思考过程」框）。\n"
             "「命中」「思考」显示「—」表示服务商这次没有回传该字段，并不代表是 0（0 会照原样显示 0）。\n"
             "服务端不返回用量时退回本地估算：中日韩文字约 1 字≈1 Token、其余约 4 字符≈1 Token，不含图片，也不显示命中/思考。"
         )
+
+        # 思考过程框：默认隐藏，只有本次响应真的流出了 reasoning 才显示
+        self.reasoning_container = QWidget()
+        reasoning_layout = QVBoxLayout(self.reasoning_container)
+        reasoning_layout.setContentsMargins(0, 0, 0, 0)
+        reasoning_layout.setSpacing(4)
+
+        reasoning_header = QHBoxLayout()
+        reasoning_header.setContentsMargins(0, 0, 0, 0)
+        reasoning_header.setSpacing(8)
+        reasoning_header.addWidget(QLabel("思考过程："))
+        reasoning_header.addStretch(1)
+        self.reasoning_toggle = QPushButton("收起")
+        self.reasoning_toggle.setToolTip("收起 / 展开思考内容")
+        self.reasoning_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reasoning_toggle.setStyleSheet(self.SAVE_BTN_STYLE)
+        self.reasoning_toggle.clicked.connect(self._toggle_reasoning)
+        reasoning_header.addWidget(self.reasoning_toggle)
+        reasoning_layout.addLayout(reasoning_header)
+
+        self.reasoning_edit = BoundedTextEdit()
+        self.reasoning_edit.setReadOnly(True)
+        self.reasoning_edit.setPlaceholderText("模型返回的思考过程会在这里实时滚动显示")
+        self.reasoning_edit.setFixedHeight(120)
+        self.reasoning_edit.setStyleSheet(
+            "QPlainTextEdit { background-color: #fbfbfc; border: 1px solid #e2e5ea;"
+            " border-radius: 6px; padding: 6px; font-size: 12px; color: #555; }"
+        )
+        reasoning_layout.addWidget(self.reasoning_edit)
+        self.reasoning_container.setVisible(False)
 
         if mode == "caption":
             self.image_drop = ImageDropArea(self)
@@ -824,6 +891,7 @@ class TaskPage(QWidget):
             right_layout.addLayout(source_header)
 
             right_layout.addWidget(self.source_edit, 1)
+            right_layout.addWidget(self.reasoning_container)
             right_layout.addWidget(QLabel("生成结果："))
             right_layout.addWidget(self.output_edit, 2)
             right_layout.addWidget(self.stats_label)
@@ -831,15 +899,30 @@ class TaskPage(QWidget):
             self.splitter.addWidget(right_widget)
             self.splitter.setSizes([500, 700])
         else:
-            input_group = QGroupBox("编辑要求 / 提示词输入")
+            # 提示词优化页：左边上大框放提示词、下面小框放其他要求；右边思考过程独立一行，下面是结果
+            input_group = QGroupBox("提示词输入")
             input_layout = QVBoxLayout(input_group)
-            input_layout.addWidget(self.source_edit)
+            input_layout.addWidget(self.source_edit, 1)
+
+            self.extra_edit = BoundedTextEdit()
+            self.extra_edit.setPlaceholderText("其他要求（可选）：比如风格、画面比例、不要出现什么…")
+            self.extra_edit.setFixedHeight(90)
+            input_layout.addWidget(QLabel("其他要求："))
+            input_layout.addWidget(self.extra_edit)
+
             output_group = QGroupBox("生成结果")
             output_layout = QVBoxLayout(output_group)
             output_layout.addWidget(self.output_edit)
             output_layout.addWidget(self.stats_label)
+
+            right_widget = QWidget()
+            right_layout = QVBoxLayout(right_widget)
+            right_layout.setContentsMargins(0, 0, 0, 0)
+            right_layout.addWidget(self.reasoning_container)
+            right_layout.addWidget(output_group, 1)
+
             self.splitter.addWidget(input_group)
-            self.splitter.addWidget(output_group)
+            self.splitter.addWidget(right_widget)
             self.splitter.setSizes([600, 600])
 
         layout.addWidget(self.splitter, 1)
@@ -874,6 +957,29 @@ class TaskPage(QWidget):
         button_row.addWidget(self.copy_button)
         button_row.addWidget(save_button)
         layout.addLayout(button_row)
+
+    def append_reasoning(self, text: str):
+        """把流式思考片段追加进思考框；首次收到时自动显示出来。"""
+        if not text:
+            return
+        if self.reasoning_container.isHidden():
+            self.reasoning_container.setVisible(True)
+            self.reasoning_edit.setVisible(True)
+            self.reasoning_toggle.setText("收起")
+        append_stream_text(self.reasoning_edit, text)
+
+    def reset_reasoning(self):
+        """开始新一轮生成前清空并隐藏思考框。"""
+        self.reasoning_edit.clear()
+        self.reasoning_edit.setVisible(True)
+        self.reasoning_toggle.setText("收起")
+        self.reasoning_container.setVisible(False)
+
+    def _toggle_reasoning(self):
+        """收起 / 展开思考正文（标题行始终保留）。"""
+        collapsed = not self.reasoning_edit.isHidden()
+        self.reasoning_edit.setVisible(not collapsed)
+        self.reasoning_toggle.setText("展开" if collapsed else "收起")
 
     def _copy_result(self):
         content = self.output_edit.toPlainText().strip()
@@ -1046,6 +1152,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("提示词小助手 Desktop")
+        self.setWindowIcon(app_icon())
         self.resize(1300, 850)
         self.setMinimumSize(1000, 700)
         self.config = load_config()
@@ -1055,6 +1162,7 @@ class MainWindow(QMainWindow):
         self.worker: GenerateWorker | None = None
         self.active_output: QPlainTextEdit | None = None
         self.active_stats_label: QLabel | None = None
+        self.active_page: TaskPage | None = None
         self._gen_input_tokens = 0
         self._gen_usage: dict | None = None
         self._gen_started_at = 0.0
@@ -1684,6 +1792,10 @@ class MainWindow(QMainWindow):
             if not user_text:
                 QMessageBox.warning(self, "提示", "请输入需要优化的提示词。")
                 return
+            # 「其他要求」是可选的，拼在提示词后面一起送模型
+            extra_text = page.extra_edit.toPlainText().strip() if hasattr(page, "extra_edit") else ""
+            if extra_text:
+                user_text = f"{user_text}\n\n其他要求：\n{extra_text}"
             rule_combo = getattr(page, "rule_combo", None)
             if rule_combo is None or rule_combo.currentData() is None:
                 QMessageBox.warning(self, "提示", "当前还没有可用的规则，请先在「规则管理」中新增一条规则。")
@@ -1722,6 +1834,8 @@ class MainWindow(QMainWindow):
         self.active_output = page.output_edit
         self.active_output.clear()
         self.active_stats_label = page.stats_label
+        self.active_page = page
+        page.reset_reasoning()
         self._gen_usage = None
         self._gen_input_tokens = estimate_tokens(system_prompt) + estimate_tokens(user_text)
         page.stats_label.setText("正在生成...")
@@ -1761,6 +1875,7 @@ class MainWindow(QMainWindow):
 
         self.worker = GenerateWorker(request_config, system_prompt, user_text, images_data)
         self.worker.chunk_received.connect(self._generation_chunk)
+        self.worker.reasoning_received.connect(self._generation_reasoning)
         self.worker.usage_received.connect(self._generation_usage)
         self.worker.failed.connect(self._generation_failed)
         self.worker.finished.connect(lambda: self._generation_finished(page))
@@ -1769,12 +1884,13 @@ class MainWindow(QMainWindow):
 
     def _generation_chunk(self, text: str):
         if self.active_output:
-            cursor = self.active_output.textCursor()
-            cursor.movePosition(cursor.MoveOperation.End)
-            cursor.insertText(text)
-            self.active_output.setTextCursor(cursor)
-            self.active_output.ensureCursorVisible()
+            append_stream_text(self.active_output, text)
             self._refresh_stats()
+
+    def _generation_reasoning(self, text: str):
+        """收到思考过程增量。"""
+        if self.active_page:
+            self.active_page.append_reasoning(text)
 
     def _generation_usage(self, usage: dict):
         """收到服务端返回的真实 token 用量（流结束前到达）。"""
@@ -1835,6 +1951,7 @@ class MainWindow(QMainWindow):
 
         self.active_output = None
         self.active_stats_label = None
+        self.active_page = None
         self._gen_usage = None
         self._gen_input_tokens = 0
         self._gen_started_at = 0.0
@@ -1854,6 +1971,7 @@ def main():
     app.setApplicationName("PromptAssistantDesktop")
     app.setOrganizationName("PromptAssistant")
     app.setStyleSheet(MODERN_QSS)
+    app.setWindowIcon(app_icon())
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
