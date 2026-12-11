@@ -1933,14 +1933,14 @@ class MainWindow(QMainWindow):
                 f" ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
             )
         else:
-            # 服务端没给用量，退回本地估算（估算拿不到命中/思考，此时不显示「—」，免得误读成服务商没给）
-            # 输出 = 思考 + 正文：思考 token 最终也计入 completion，估算阶段一并算上才不会显示 ≈0
+            # 服务端还没给用量：只显示一个总 Token 预估值与耗时，不拆输入/输出明细
+            # （输入估算值在一次生成中固定不变，展示出来没有意义）
+            # 输出 = 思考 + 正文，思考 token 最终也计入 completion，一并估算
             in_tok = self._gen_input_tokens
             out_tok = estimate_tokens(reasoning_text) + estimate_tokens(output_text)
             text = (
                 f"{model_name} ｜ 总 Token ≈{in_tok + out_tok:,}（本地估算）"
-                f"＝输入 ≈{in_tok:,} ＋输出 ≈{out_tok:,}"
-                f" ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
+                f" ｜ 耗时 {elapsed:.1f}s"
             )
         self.active_stats_label.setText(text)
 
