@@ -1906,7 +1906,11 @@ class MainWindow(QMainWindow):
             return
 
         output_text = self.active_output.toPlainText()
-        chars = len("".join(output_text.split()))          # 字数不含空白
+        # 思考阶段正文还没出来，把思考文本也纳入估算，数值才会随生成增长
+        reasoning_edit = getattr(self.active_page, "reasoning_edit", None)
+        reasoning_text = reasoning_edit.toPlainText() if reasoning_edit is not None else ""
+        # 字数按「思考 + 正文」总量统计，和 token 口径一致，正文出现时不会回落
+        chars = len("".join((reasoning_text + output_text).split()))   # 不含空白
         elapsed = max(0.0, time.time() - self._gen_started_at) if self._gen_started_at else 0.0
         model_name = str(self.config.get("model", "")).strip() or "未知模型"
 
@@ -1930,8 +1934,9 @@ class MainWindow(QMainWindow):
             )
         else:
             # 服务端没给用量，退回本地估算（估算拿不到命中/思考，此时不显示「—」，免得误读成服务商没给）
+            # 输出 = 思考 + 正文：思考 token 最终也计入 completion，估算阶段一并算上才不会显示 ≈0
             in_tok = self._gen_input_tokens
-            out_tok = estimate_tokens(output_text)
+            out_tok = estimate_tokens(reasoning_text) + estimate_tokens(output_text)
             text = (
                 f"{model_name} ｜ 总 Token ≈{in_tok + out_tok:,}（本地估算）"
                 f"＝输入 ≈{in_tok:,} ＋输出 ≈{out_tok:,}"
