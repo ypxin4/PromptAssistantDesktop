@@ -16,6 +16,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "api_key": "",
     "custom_payload": "",
     "timeout": 180,
+    # 图片反推页「补充编辑要求」里保存下来的内容，下次启动自动填回
+    "caption_requirement": "",
 }
 
 
