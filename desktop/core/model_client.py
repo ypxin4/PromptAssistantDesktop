@@ -10,6 +10,64 @@ class ModelError(RuntimeError):
     pass
 
 
+def _dig(data: Any, *keys: str) -> Any:
+    """按路径安全地取嵌套字典里的值，取不到就返回 None。"""
+    cur = data
+    for key in keys:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    return cur
+
+
+def _first_not_none(*values: Any) -> Any:
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def extract_usage_details(usage: dict[str, Any]) -> dict[str, Any]:
+    """从各家服务商的 usage 里捞出「缓存命中」与「思考」token 数。
+
+    各家字段名不统一，这里按常见写法逐个尝试：
+      缓存命中：prompt_tokens_details.cached_tokens（OpenAI / 火山 / 通义 / 智谱）
+                prompt_cache_hit_tokens（DeepSeek）
+                cached_tokens / prompt_tokens_details.cache_read_input_tokens
+      思考 token：completion_tokens_details.reasoning_tokens（OpenAI / 火山 / 通义 / DeepSeek）
+                reasoning_tokens / thoughts_token_count / thinking_tokens
+    注意：思考 token 已包含在 completion_tokens 内，缓存命中已包含在 prompt_tokens 内，
+    这里只是把它们单独拎出来展示，不做任何加减。
+    """
+    if not isinstance(usage, dict):
+        return {}
+
+    cached = _first_not_none(
+        _dig(usage, "prompt_tokens_details", "cached_tokens"),
+        _dig(usage, "prompt_cache_hit_tokens"),
+        _dig(usage, "cached_tokens"),
+        _dig(usage, "prompt_tokens_details", "cache_read_input_tokens"),
+        _dig(usage, "input_tokens_details", "cached_tokens"),
+    )
+    reasoning = _first_not_none(
+        _dig(usage, "completion_tokens_details", "reasoning_tokens"),
+        _dig(usage, "output_tokens_details", "reasoning_tokens"),
+        _dig(usage, "reasoning_tokens"),
+        _dig(usage, "completion_tokens_details", "reasoning"),
+        _dig(usage, "thoughts_token_count"),
+        _dig(usage, "thinking_tokens"),
+    )
+
+    details: dict[str, Any] = {}
+    for name, value in (("cached_tokens", cached), ("reasoning_tokens", reasoning)):
+        try:
+            if value is not None:
+                details[name] = int(value)
+        except (TypeError, ValueError):
+            pass
+    return details
+
+
 # chat_stream 的分片类型：
 #   str  = 正常的文本增量
 #   dict = {"type": "usage", "prompt_tokens": ..., "completion_tokens": ...} 服务端返回的真实用量
@@ -129,6 +187,7 @@ class ModelClient:
                             "type": "usage",
                             "prompt_tokens": usage.get("prompt_tokens"),
                             "completion_tokens": usage.get("completion_tokens"),
+                            **extract_usage_details(usage),
                         }
                     choices = data.get("choices") or []
                     if choices:
