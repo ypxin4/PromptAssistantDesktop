@@ -749,6 +749,13 @@ class ImageDropArea(QWidget):
 
 
 class TaskPage(QWidget):
+    # 「补充编辑要求」旁边那个小保存按钮的两种样式（常态 / 保存成功的绿色反馈）
+    SAVE_BTN_STYLE = "QPushButton { padding: 3px 12px; font-size: 12px; }"
+    SAVE_BTN_STYLE_OK = (
+        "QPushButton { padding: 3px 12px; font-size: 12px;"
+        " background-color: #e6f4ea; color: #1e8e3e; border-color: #1e8e3e; font-weight: bold; }"
+    )
+
     def __init__(self, mode: str, title: str, rule_items: list[tuple[str, str]] | None = None, default_rule_id: str | None = None):
         super().__init__()
         self.mode = mode
@@ -798,7 +805,21 @@ class TaskPage(QWidget):
             right_widget = QWidget()
             right_layout = QVBoxLayout(right_widget)
             right_layout.setContentsMargins(0, 0, 0, 0)
-            right_layout.addWidget(QLabel("补充编辑要求："))
+
+            # 「补充编辑要求」标题行：右边放一个小号保存按钮
+            source_header = QHBoxLayout()
+            source_header.setContentsMargins(0, 0, 0, 0)
+            source_header.setSpacing(8)
+            source_header.addWidget(QLabel("补充编辑要求："))
+            source_header.addStretch(1)
+            self.save_source_button = QPushButton("保存要求")
+            self.save_source_button.setToolTip("把「补充编辑要求」保存为 txt 文件，方便下次直接复用")
+            self.save_source_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.save_source_button.setStyleSheet(self.SAVE_BTN_STYLE)
+            self.save_source_button.clicked.connect(self._save_source_text)
+            source_header.addWidget(self.save_source_button)
+            right_layout.addLayout(source_header)
+
             right_layout.addWidget(self.source_edit, 1)
             right_layout.addWidget(QLabel("生成结果："))
             right_layout.addWidget(self.output_edit, 2)
@@ -886,6 +907,39 @@ class TaskPage(QWidget):
             open_directory(drop_dir)
         except Exception as e:
             QMessageBox.warning(self, "打开失败", f"无法打开目录：{e}\n\n路径为：{get_web_drop_dir()}")
+
+    def _save_source_text(self):
+        """把「补充编辑要求」里的文字保存成 txt 文件。"""
+        content = self.source_edit.toPlainText().strip()
+        if not content:
+            QMessageBox.warning(self, "提示", "补充编辑要求是空的，没有内容可保存")
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self,
+            "保存补充编辑要求",
+            "补充编辑要求.txt",
+            "文本文件 (*.txt);;所有文件 (*.*)",
+        )
+        if not filename:
+            return
+        try:
+            Path(filename).write_text(content, encoding="utf-8")
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失败", f"无法写入文件：{exc}")
+            return
+        self._flash_source_saved()
+
+    def _flash_source_saved(self):
+        """按钮短暂变成绿色的「已保存」，再恢复原样。"""
+        button = self.save_source_button
+        button.setText("已保存")
+        button.setStyleSheet(self.SAVE_BTN_STYLE_OK)
+
+        def reset_button():
+            button.setText("保存要求")
+            button.setStyleSheet(self.SAVE_BTN_STYLE)
+
+        QTimer.singleShot(1500, reset_button)
 
     def _save_result(self):
         content = self.output_edit.toPlainText().strip()
