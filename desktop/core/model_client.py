@@ -27,6 +27,14 @@ def _first_not_none(*values: Any) -> Any:
     return None
 
 
+def _first_text(*values: Any) -> str:
+    """取第一个非空字符串；思考内容的字段名各家不同，用它统一兼容。"""
+    for value in values:
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def extract_usage_details(usage: dict[str, Any]) -> dict[str, Any]:
     """从各家服务商的 usage 里捞出「缓存命中」与「思考」token 数。
 
@@ -71,6 +79,7 @@ def extract_usage_details(usage: dict[str, Any]) -> dict[str, Any]:
 # chat_stream 的分片类型：
 #   str  = 正常的文本增量
 #   dict = {"type": "usage", "prompt_tokens": ..., "completion_tokens": ...} 服务端返回的真实用量
+#        = {"type": "reasoning", "text": "..."} 思考过程（思维链）增量
 StreamChunk = Union[str, dict[str, Any]]
 
 
@@ -191,8 +200,19 @@ class ModelClient:
                         }
                     choices = data.get("choices") or []
                     if choices:
-                        delta = choices[0].get("delta", {})
-                        # 只提取 content，强行过滤 reasoning_content
+                        choice = choices[0]
+                        delta = choice.get("delta") or {}
+                        # 思考过程：DeepSeek / 通义 / vLLM 用 reasoning_content，
+                        # OpenRouter 用 reasoning，少数实现放在 message 里，也可能叫 thinking
+                        reasoning_piece = _first_text(
+                            delta.get("reasoning_content"),
+                            delta.get("reasoning"),
+                            delta.get("thinking"),
+                            _dig(choice, "message", "reasoning_content"),
+                            _dig(choice, "message", "reasoning"),
+                        )
+                        if reasoning_piece:
+                            yield {"type": "reasoning", "text": reasoning_piece}
                         content_piece = delta.get("content")
                         if content_piece:
                             yield content_piece
@@ -250,6 +270,10 @@ class ModelClient:
                 if data.get("error"):
                     raise ModelError(str(data["error"]))
                 message = data.get("message") or {}
+                # Ollama 的思考模式把思维链放在 message.thinking
+                thinking_piece = message.get("thinking")
+                if thinking_piece:
+                    yield {"type": "reasoning", "text": thinking_piece}
                 content_piece = message.get("content")
                 if content_piece:
                     yield content_piece
