@@ -786,18 +786,22 @@ class TaskPage(QWidget):
         self.output_edit.setReadOnly(True)
         self.output_edit.setPlaceholderText("生成的提示词将在此处实时显示...")
 
-        # 输出框下方的统计条：模型 / Token 消耗 / 字数 / 耗时
+        # 输出框下方的统计条：模型 / Token（含缓存命中与思考）/ 字数 / 耗时，压成一行显示
         self.stats_label = QLabel()
-        self.stats_label.setWordWrap(True)
-        self.stats_label.setText("生成完成后将在此显示：所用模型、Token 消耗、字数与耗时")
+        self.stats_label.setWordWrap(False)
+        self.stats_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.stats_label.setText("生成完成后将在此显示：模型、Token（含缓存命中与思考）、字数、耗时")
         self.stats_label.setStyleSheet(
             "color: #666; background-color: #f6f7f9; border: 1px solid #e2e5ea;"
-            " border-radius: 6px; padding: 4px 8px; font-size: 12px;"
+            " border-radius: 6px; padding: 3px 8px; font-size: 11px;"
         )
         self.stats_label.setToolTip(
             "模型名为本次请求实际使用的模型（设置页保存的那个）。\n"
-            "Token 优先显示服务端返回的真实用量：输入含系统提示词与图片，输出为生成文本。\n"
-            "若服务端未返回用量，则退回本地估算：中日韩文字约 1 字≈1 Token、其余约 4 字符≈1 Token，且不含图片。"
+            "「输入」含系统提示词与图片，「输出」为生成文本；两者之和即本次总量。\n"
+            "命中 = 服务端缓存命中的提示词 token（按缓存价计费的部分），由服务商返回。\n"
+            "思考 = 本次推理/思维链消耗的 token，已包含在「输出」里（本工具不显示思考正文）。\n"
+            "「命中」「思考」显示「—」表示服务商这次没有回传该字段，并不代表是 0（0 会照原样显示 0）。\n"
+            "服务端不返回用量时退回本地估算：中日韩文字约 1 字≈1 Token、其余约 4 字符≈1 Token，不含图片，也不显示命中/思考。"
         )
 
         if mode == "caption":
@@ -813,10 +817,9 @@ class TaskPage(QWidget):
             source_header.addWidget(QLabel("补充编辑要求："))
             source_header.addStretch(1)
             self.save_source_button = QPushButton("保存要求")
-            self.save_source_button.setToolTip("把「补充编辑要求」保存为 txt 文件，方便下次直接复用")
+            self.save_source_button.setToolTip("把「补充编辑要求」记在软件里，下次打开自动填回这个框")
             self.save_source_button.setCursor(Qt.CursorShape.PointingHandCursor)
             self.save_source_button.setStyleSheet(self.SAVE_BTN_STYLE)
-            self.save_source_button.clicked.connect(self._save_source_text)
             source_header.addWidget(self.save_source_button)
             right_layout.addLayout(source_header)
 
@@ -908,31 +911,10 @@ class TaskPage(QWidget):
         except Exception as e:
             QMessageBox.warning(self, "打开失败", f"无法打开目录：{e}\n\n路径为：{get_web_drop_dir()}")
 
-    def _save_source_text(self):
-        """把「补充编辑要求」里的文字保存成 txt 文件。"""
-        content = self.source_edit.toPlainText().strip()
-        if not content:
-            QMessageBox.warning(self, "提示", "补充编辑要求是空的，没有内容可保存")
-            return
-        filename, _ = QFileDialog.getSaveFileName(
-            self,
-            "保存补充编辑要求",
-            "补充编辑要求.txt",
-            "文本文件 (*.txt);;所有文件 (*.*)",
-        )
-        if not filename:
-            return
-        try:
-            Path(filename).write_text(content, encoding="utf-8")
-        except Exception as exc:
-            QMessageBox.warning(self, "保存失败", f"无法写入文件：{exc}")
-            return
-        self._flash_source_saved()
-
-    def _flash_source_saved(self):
-        """按钮短暂变成绿色的「已保存」，再恢复原样。"""
+    def flash_saved(self, text: str = "已保存"):
+        """按钮短暂变成绿色的「已保存 / 已清空」，再恢复原样。"""
         button = self.save_source_button
-        button.setText("已保存")
+        button.setText(text)
         button.setStyleSheet(self.SAVE_BTN_STYLE_OK)
 
         def reset_button():
@@ -949,6 +931,115 @@ class TaskPage(QWidget):
         filename, _ = QFileDialog.getSaveFileName(self, "保存结果", "提示词结果.txt", "文本文件 (*.txt);;所有文件 (*.*)")
         if filename:
             Path(filename).write_text(content, encoding="utf-8")
+
+
+class ModelComboBox(QComboBox):
+    """模型下拉框：展开后在列表顶部提供搜索框，输入关键字即时过滤列表。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._search_edit: QLineEdit | None = None
+        self._full_items: list = []
+        self.activated.connect(self._on_item_picked)
+
+    # ---------- 对外 ----------
+
+    def set_full_models(self, models: list):
+        """刷新模型后保存完整列表，并按搜索框当前内容重新过滤。"""
+        self._full_items = list(models)
+        if self._search_edit is not None:
+            self._apply_filter(self._search_edit.text())
+
+    def clear_search(self):
+        if self._search_edit is not None and self._search_edit.text():
+            self._search_edit.clear()
+
+    # ---------- 弹出层 ----------
+
+    def showPopup(self):
+        self._ensure_search_box()
+        super().showPopup()
+        if self._search_edit is not None:
+            # 展开即可直接输入，无需先点搜索框
+            self._search_edit.setFocus(Qt.FocusReason.PopupFocusReason)
+            self._search_edit.selectAll()
+
+    def _ensure_search_box(self):
+        if not self._full_items:
+            return  # 还没刷新过模型，列表只有一条，不需要搜索
+        view = self.view()
+        container = view.parentWidget() if view is not None else None
+        layout = container.layout() if container is not None else None
+        if layout is None:
+            return
+        if self._search_edit is None:
+            edit = QLineEdit(container)
+            edit.setObjectName("modelPopupSearch")
+            edit.setPlaceholderText("输入关键字过滤模型列表，如 m2.5")
+            edit.setClearButtonEnabled(True)
+            edit.textChanged.connect(self._apply_filter)
+            edit.installEventFilter(self)
+            self._search_edit = edit
+        elif self._search_edit.parentWidget() is not container:
+            self._search_edit.setParent(container)
+        if layout.indexOf(self._search_edit) < 0:
+            layout.insertWidget(0, self._search_edit)
+
+    def _apply_filter(self, text: str = ""):
+        if not self._full_items:
+            return
+        needle = (text or "").strip().lower()
+        if needle:
+            wanted = [m for m in self._full_items if needle in m.lower()]
+        else:
+            wanted = list(self._full_items)
+        if wanted == [self.itemText(i) for i in range(self.count())]:
+            return
+        keep = self.currentText()
+        self.blockSignals(True)
+        super().clear()
+        for m in wanted:
+            self.addItem(m)
+        self.blockSignals(False)
+        if keep:
+            # 可编辑下拉：只改显示文本，不会往列表里新增条目
+            self.setCurrentText(keep)
+
+    def _on_item_picked(self, _index: int):
+        # 从列表里选中模型后清空搜索，下次展开是完整列表
+        self.clear_search()
+
+    # ---------- 搜索框里的键盘操作 ----------
+
+    def eventFilter(self, obj, event):
+        if obj is self._search_edit and event.type() == QEvent.KeyPress:
+            view = self.view()
+            model = view.model()
+            key = event.key()
+            if key in (Qt.Key_Down, Qt.Key_Up) and model is not None and model.rowCount() > 0:
+                cur = view.currentIndex()
+                if cur.isValid():
+                    row = cur.row() + (1 if key == Qt.Key_Down else -1)
+                else:
+                    row = 0 if key == Qt.Key_Down else model.rowCount() - 1
+                row = max(0, min(row, model.rowCount() - 1))
+                idx = model.index(row, 0)
+                view.setCurrentIndex(idx)
+                view.scrollTo(idx)
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                cur = view.currentIndex()
+                if not cur.isValid() and model is not None and model.rowCount() > 0:
+                    cur = model.index(0, 0)
+                if cur.isValid():
+                    self.setCurrentIndex(cur.row())
+                self.hidePopup()
+                self.clear_search()
+                return True
+            if key == Qt.Key_Escape:
+                self.hidePopup()
+                return True
+        return super().eventFilter(obj, event)
 
 
 class MainWindow(QMainWindow):
@@ -987,6 +1078,19 @@ class MainWindow(QMainWindow):
                         return True
         return super().eventFilter(obj, event)
 
+    def _save_caption_requirement(self):
+        """把「补充编辑要求」记进配置，下次打开软件自动填回输入框。"""
+        page = self.caption_page
+        text = page.source_edit.toPlainText().strip()
+        self.config["caption_requirement"] = text
+        try:
+            save_config(self.config)
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失败", f"无法写入配置：{exc}")
+            return
+        # 存空内容等于取消记住，给个不一样的反馈
+        page.flash_saved("已保存" if text else "已清空")
+
     def _compress_max_dim(self) -> int:
         try:
             return max(64, int(self.config.get("compress_max_dim", 1024)))
@@ -1019,6 +1123,11 @@ class MainWindow(QMainWindow):
 
         self.caption_page = TaskPage("caption", "图片反推", caption_items, default_sel.get("vision_prompts"))
         self.caption_page.generate_button.clicked.connect(lambda: self._run_task(self.caption_page))
+        self.caption_page.save_source_button.clicked.connect(self._save_caption_requirement)
+        # 上次保存过的「补充编辑要求」自动填回，省得每次重打
+        saved_requirement = str(self.config.get("caption_requirement", "") or "")
+        if saved_requirement:
+            self.caption_page.source_edit.setPlainText(saved_requirement)
         tabs.addTab(self.caption_page, "图片反推")
 
         self.expand_page = TaskPage("expand", "提示词优化", expand_items, default_sel.get("expand_prompts"))
@@ -1256,7 +1365,7 @@ class MainWindow(QMainWindow):
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
 
         # ---- 4. 模型名称：可编辑下拉 + 刷新 ----
-        self.model_combo = QComboBox()
+        self.model_combo = ModelComboBox()
         self.model_combo.setEditable(True)
         self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         saved_model = str(self.config.get("model", ""))
@@ -1457,12 +1566,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "接口没有返回任何模型，可手动输入。")
             self.model_combo.setFocus()
             return
+        self.model_combo.clear_search()  # 刷新后先清掉上次的搜索词
         current = self.model_combo.currentText().strip()
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
         for m in models:
             self.model_combo.addItem(m)
         self.model_combo.blockSignals(False)
+        self.model_combo.set_full_models(models)
         if current and current in models:
             self.model_combo.setCurrentText(current)
         else:
@@ -1683,21 +1794,28 @@ class MainWindow(QMainWindow):
         usage = self._gen_usage or {}
         in_tok = int(usage.get("prompt_tokens") or 0)
         out_tok = int(usage.get("completion_tokens") or 0)
+        cached_tok = usage.get("cached_tokens")
+        think_tok = usage.get("reasoning_tokens")
+
+        # 服务商没返回的项统一显示「—」，保证每次格式一致、方便逐条对比
+        cached_part = f"{int(cached_tok):,}" if cached_tok is not None else "—"
+        think_part = f"{int(think_tok):,}" if think_tok is not None else "—"
 
         if in_tok or out_tok:
             # 服务端返回了真实用量（含图片 token）
             text = (
-                f"模型 {model_name} ｜ 本次消耗：{in_tok + out_tok:,} Token"
-                f"（输入 {in_tok:,} / 输出 {out_tok:,}，服务端实测）"
+                f"{model_name} ｜ 总 Token {in_tok + out_tok:,}"
+                f"＝输入 {in_tok:,}（命中 {cached_part}）"
+                f"＋输出 {out_tok:,}（思考 {think_part}）"
                 f" ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
             )
         else:
-            # 服务端没给用量，退回本地估算
+            # 服务端没给用量，退回本地估算（估算拿不到命中/思考，此时不显示「—」，免得误读成服务商没给）
             in_tok = self._gen_input_tokens
             out_tok = estimate_tokens(output_text)
             text = (
-                f"模型 {model_name} ｜ 本次消耗：约 {in_tok + out_tok:,} Token"
-                f"（输入 ≈{in_tok:,} / 输出 ≈{out_tok:,}，本地估算）"
+                f"{model_name} ｜ 总 Token ≈{in_tok + out_tok:,}（本地估算）"
+                f"＝输入 ≈{in_tok:,} ＋输出 ≈{out_tok:,}"
                 f" ｜ {chars:,} 字 ｜ 耗时 {elapsed:.1f}s"
             )
         self.active_stats_label.setText(text)
