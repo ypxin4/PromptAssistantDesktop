@@ -1891,6 +1891,9 @@ class MainWindow(QMainWindow):
         """收到思考过程增量。"""
         if self.active_page:
             self.active_page.append_reasoning(text)
+            # 思考阶段正文还没输出，统计条也要跟着刷新成预估信息，
+            # 否则开启思考后会一直停在「正在生成...」不动
+            self._refresh_stats()
 
     def _generation_usage(self, usage: dict):
         """收到服务端返回的真实 token 用量（流结束前到达）。"""
